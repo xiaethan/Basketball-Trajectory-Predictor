@@ -1,1 +1,3 @@
 data/raw/
+data/processed/free_throw_yolo/video_transformer_cache/
+data/processed/free_throw_yolo/upscaled_*/
