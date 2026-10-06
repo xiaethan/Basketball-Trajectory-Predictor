@@ -3,3 +3,6 @@ pandas
 opencv-python
 matplotlib
 scipy
+ultralytics
+supervision==0.27.0
+pillow
