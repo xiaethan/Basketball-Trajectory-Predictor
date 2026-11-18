@@ -2,3 +2,6 @@ data/raw/
 data/processed/free_throw_yolo/video_transformer_cache/
 data/processed/free_throw_yolo/upscaled_*/
 data/
+models/shot_params.npz
+models/model.pt
+yolo8s.pt
