@@ -1,3 +1,8 @@
 data/raw/
 data/processed/free_throw_yolo/video_transformer_cache/
 data/processed/free_throw_yolo/upscaled_*/
+
+*.csv
+*.mp4
+*.gif
+*.jpg
