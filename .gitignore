@@ -6,3 +6,7 @@ data/processed/free_throw_yolo/upscaled_*/
 *.mp4
 *.gif
 *.jpg
+data/
+models/shot_params.npz
+models/model.pt
+yolo8s.pt
