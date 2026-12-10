@@ -30,22 +30,14 @@ import cv2
 import numpy as np
 import torch
 from torch import nn
-from torchvision.models import resnet18
 from torchvision.models import ResNet18_Weights, resnet18
 
 ROOT = Path(__file__).resolve().parent
 DATA_ROOT = ROOT / "data" / "raw" / "Basketball_51 dataset"
-# MODEL_PATH = ROOT / "models" / "model.pt"
-# PARAMS_PATH = ROOT / "models" / "shot_params.npz"
-# EVAL_DIR = ROOT / "data" / "processed" / "shot_model"
-# CLIP_FRAMES = 8
-# CLIP_SIZE = 160
-# CLIP_MEAN = 0.5
-# CLIP_STD = 0.5
-
-# put model_v4_cut80.pt inside local models/ folder and run python3 -c "import model_v4_cut65.pt; model_v4_cut65.pt.run_live(camera=0, seconds=None)"
-MODEL_PATH = ROOT / "models" / "model_v4_cut80.pt"  # model_v4_cut65.pt
+ALL_DATA_GLOB = "Basketball_51*"
+MODEL_PATH = ROOT / "models" / "model_v4_cut80.pt"
 V5_MODEL_CANDIDATES = (
+    ROOT / "models" / "model_v6_cut80.pt",
     ROOT / "models" / "model_v5_cut80.pt",
     ROOT / "models" / "model_v5_cut100.pt",
     ROOT / "models" / "model_v4_cut80.pt",
@@ -55,12 +47,17 @@ PARAMS_PATH = ROOT / "models" / "shot_params.npz"
 EVAL_DIR = ROOT / "data" / "processed" / "shot_model"
 CLIP_FRAMES = 8
 CLIP_SIZE = 160
+V6_FRAMES = 8
+V6_CACHE_FRAMES = 12
+V6_RIM_FRAMES = 8
+V6_RIM_SIZE = 96
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
 CLIP_MEAN = 0.5
 CLIP_STD = 0.5
 YOLO26_DET_WEIGHTS = "yolo26s.pt"
 YOLO26_POSE_WEIGHTS = "yolo26n-pose.pt"
+RIM_YOLO_WEIGHTS = ROOT / "models" / "rim_yolo26n.pt"
 
 FEATURE_NAMES = (
     "poly_a",
@@ -89,6 +86,27 @@ KINEMATIC_FEATURE_NAMES = (
     "wrist_above_head_frac",
 )
 KINEMATIC_DIM = len(KINEMATIC_FEATURE_NAMES)
+V6_KINEMATIC_FEATURE_NAMES = (
+    "rim_locked",
+    "rim_cx_norm",
+    "rim_cy_norm",
+    "rim_rad_norm",
+    "shooter_dx_to_rim",
+    "shooter_dist_to_rim",
+    "pose_detect_rate",
+    "elbow_angle_norm",
+    "elbow_delta_norm",
+    "shoulder_angle_norm",
+    "min_knee_angle_norm",
+    "wrist_above_head_frac",
+    "rim_late_motion",
+    "rim_top_bottom_ratio",
+    "ball_detect_rate",
+    "inlier_fraction",
+    "arrival_offset",
+    "entry_angle_norm",
+)
+V6_KIN_DIM = len(V6_KINEMATIC_FEATURE_NAMES)
 RIM_MAKE_FRACTION = 0.70
 MIN_POINTS = 6
 
@@ -208,6 +226,140 @@ class ShotVideoNetV5(nn.Module):
         kin_ctx = self.kin_net(kin_norm)
         fused_logit = self.fusion_head(torch.cat([vis_ctx, kin_ctx], dim=-1))
         return (vis_logit + fused_logit).squeeze(-1)
+
+
+def _make_motion_tower():
+    return nn.Sequential(
+        nn.Conv2d(3, 16, kernel_size=5, stride=2, padding=2),
+        nn.BatchNorm2d(16),
+        nn.ReLU(),
+        nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
+        nn.BatchNorm2d(32),
+        nn.ReLU(),
+        nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),
+        nn.BatchNorm2d(64),
+        nn.ReLU(),
+        nn.AdaptiveAvgPool2d(1),
+        nn.Flatten(),
+    )
+
+
+class ShotVideoNetV6(nn.Module):
+    """Unified ResNet18 + Spatial Rim-RoI Pooling + Motion + BiGRU-Attn + Kinematic MLP."""
+
+    def __init__(self, pretrained: bool = True, kin_dim: int = V6_KIN_DIM):
+        super().__init__()
+        weights = ResNet18_Weights.DEFAULT if pretrained else None
+        backbone = resnet18(weights=weights)
+        backbone.fc = nn.Identity()
+        self.backbone = backbone
+        self.motion_net = _make_motion_tower()
+        self.rim_spatial_proj = nn.Sequential(
+            nn.Linear(512, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Dropout(0.30),
+        )
+        self.temporal = nn.GRU(
+            512 + 128 + 64,
+            256,
+            num_layers=2,
+            batch_first=True,
+            bidirectional=True,
+            dropout=0.30,
+        )
+        self.attn = nn.Sequential(nn.Linear(512, 128), nn.Tanh(), nn.Linear(128, 1))
+        self.vis_proj = nn.Sequential(
+            nn.Linear(1024, 256),
+            nn.LayerNorm(256),
+            nn.ReLU(),
+            nn.Dropout(0.35),
+        )
+        self.global_head = nn.Sequential(
+            nn.Linear(256, 128),
+            nn.ReLU(),
+            nn.Dropout(0.35),
+            nn.Linear(128, 1),
+        )
+
+        self.kin_dim = kin_dim
+        self.register_buffer("kin_mean", torch.zeros(kin_dim, dtype=torch.float32))
+        self.register_buffer("kin_std", torch.ones(kin_dim, dtype=torch.float32))
+        self.register_buffer("temperature", torch.tensor(1.0, dtype=torch.float32))
+        self.kin_net = nn.Sequential(
+            nn.Linear(kin_dim, 64),
+            nn.LayerNorm(64),
+            nn.ReLU(),
+            nn.Dropout(0.25),
+            nn.Linear(64, 64),
+            nn.ReLU(),
+        )
+        self.fusion_head = nn.Sequential(
+            nn.Linear(256 + 64, 128),
+            nn.LayerNorm(128),
+            nn.ReLU(),
+            nn.Dropout(0.35),
+            nn.Linear(128, 1),
+        )
+
+    def _backbone_grid(self, flat_imgs: torch.Tensor) -> torch.Tensor:
+        x = self.backbone.conv1(flat_imgs)
+        x = self.backbone.bn1(x)
+        x = self.backbone.relu(x)
+        x = self.backbone.maxpool(x)
+        x = self.backbone.layer1(x)
+        x = self.backbone.layer2(x)
+        x = self.backbone.layer3(x)
+        x = self.backbone.layer4(x)
+        return x
+
+    def forward(
+        self,
+        clips: torch.Tensor,
+        rim_clips: torch.Tensor | None = None,
+        kinematics: torch.Tensor | None = None,
+        return_aux: bool = False,
+    ):
+        batch, frames, channels, height, width = clips.shape
+        if kinematics is None:
+            kin_tensor = torch.zeros((batch, self.kin_dim), dtype=clips.dtype, device=clips.device)
+        else:
+            kin_tensor = kinematics
+
+        fmap = self._backbone_grid(clips.reshape(batch * frames, channels, height, width))
+        _, ch_f, hf, wf = fmap.shape
+        global_feat = self.backbone.avgpool(fmap).reshape(batch, frames, ch_f)
+
+        # Differentiable Gaussian RoI pooling on layer4 grid centered on detected rim
+        locked = kin_tensor[:, 0] > 0.5
+        rx = torch.where(locked, kin_tensor[:, 1].clamp(0.05, 0.95), torch.full_like(kin_tensor[:, 1], 0.50))
+        ry = torch.where(locked, kin_tensor[:, 2].clamp(0.05, 0.70), torch.full_like(kin_tensor[:, 2], 0.25))
+        gx = (torch.arange(wf, device=clips.device, dtype=clips.dtype) + 0.5) / wf
+        gy = (torch.arange(hf, device=clips.device, dtype=clips.dtype) + 0.5) / hf
+        dist2 = (gx.view(1, 1, wf) - rx.view(batch, 1, 1)) ** 2 + (gy.view(1, hf, 1) - ry.view(batch, 1, 1)) ** 2
+        roi_w = torch.softmax((-dist2 / (2.0 * (0.24 ** 2))).reshape(batch, hf * wf), dim=-1).reshape(batch, 1, 1, hf, wf)
+        fmap_bt = fmap.reshape(batch, frames, ch_f, hf, wf)
+        rim_pooled = (fmap_bt * roi_w).sum(dim=(-2, -1))  # (B, T, 512)
+        rim_feat = self.rim_spatial_proj(rim_pooled)
+
+        diffs = torch.zeros_like(clips)
+        if frames > 1:
+            diffs[:, 1:] = torch.abs(clips[:, 1:] - clips[:, :-1])
+        motion = self.motion_net(diffs.reshape(batch * frames, channels, height, width)).reshape(batch, frames, -1)
+
+        seq, _ = self.temporal(torch.cat([global_feat, rim_feat, motion], dim=-1))
+        weights = torch.softmax(self.attn(seq), dim=1)
+        attn_ctx = (weights * seq).sum(dim=1)
+        vis_ctx = self.vis_proj(torch.cat([attn_ctx, seq[:, -1]], dim=-1))
+        g_logit = self.global_head(vis_ctx).squeeze(-1)
+
+        kin_norm = (kin_tensor - self.kin_mean) / self.kin_std.clamp_min(1e-4)
+        kin_ctx = self.kin_net(kin_norm)
+        fused_logit = self.fusion_head(torch.cat([vis_ctx, kin_ctx], dim=-1)).squeeze(-1)
+        out_logit = fused_logit + 0.50 * g_logit
+        if return_aux:
+            return out_logit, g_logit, fused_logit
+        return out_logit
 
 
 def fit_parabola(xs, ys, n_iter=80, thresh=0.35, seed=0):
@@ -364,6 +516,41 @@ def _split_rows(seed=0):
     train_rows = [rows[int(i)] for i in order[:split]]
     test_rows = [rows[int(i)] for i in order[split:]]
     return train_rows, test_rows
+
+
+def _all_labeled_clips():
+    """All Basketball-51 chunks under data/raw/Basketball_51*."""
+    rows = []
+    for chunk in sorted((ROOT / "data" / "raw").glob(ALL_DATA_GLOB)):
+        if not chunk.is_dir():
+            continue
+        for path in sorted(chunk.rglob("*")):
+            if path.suffix.lower() not in {".mp4", ".avi", ".mov", ".mkv"}:
+                continue
+            name = path.parent.name.lower()
+            if name.endswith("1"):
+                rows.append((path, 1.0))
+            elif name.endswith("0"):
+                rows.append((path, 0.0))
+    if len(rows) < 8:
+        raise RuntimeError(f"Need labeled shot clips in {ROOT / 'data' / 'raw'}. Found {len(rows)}.")
+    return rows
+
+
+def _split_rows_v6(seed=0):
+    """Full 10,311-clip 85/15 split preserving Iteration 5's held-out 514 clips strictly in test."""
+    base_train, base_test = _split_rows(seed=seed)
+    extra_rows = [
+        (p, y)
+        for p, y in _all_labeled_clips()
+        if p.parent.parent != DATA_ROOT
+    ]
+    rng = np.random.default_rng(seed + 6)
+    order = rng.permutation(len(extra_rows))
+    split = int(0.85 * len(order))
+    extra_train = [extra_rows[int(i)] for i in order[:split]]
+    extra_test = [extra_rows[int(i)] for i in order[split:]]
+    return base_train + extra_train, base_test + extra_test, base_test
 
 
 def describe_model():
@@ -575,7 +762,10 @@ def load_shot_model(model_path=None, params_path=PARAMS_PATH):
     checkpoint = torch.load(resolved, map_location="cpu", weights_only=False)
     state = checkpoint.get("state_dict", {})
     arch = checkpoint.get("arch")
-    if arch == "ShotVideoNetV5" or "motion_net.0.weight" in state:
+    if arch == "ShotVideoNetV6" or "rim_backbone.conv1.weight" in state:
+        kin_dim = int(checkpoint.get("kin_dim", V6_KIN_DIM))
+        net = ShotVideoNetV6(pretrained=False, kin_dim=kin_dim)
+    elif arch == "ShotVideoNetV5" or "motion_net.0.weight" in state:
         kin_dim = int(checkpoint.get("kin_dim", KINEMATIC_DIM))
         net = ShotVideoNetV5(pretrained=False, kin_dim=kin_dim)
     else:
@@ -588,12 +778,21 @@ def load_shot_model(model_path=None, params_path=PARAMS_PATH):
     else:
         params = {"threshold": np.float32(0.5)}
     params.setdefault("threshold", np.float32(checkpoint.get("threshold", 0.5)))
-    params["arch"] = "ShotVideoNetV5" if isinstance(net, ShotVideoNetV5) else "ShotVideoNet"
+    if isinstance(net, ShotVideoNetV6):
+        params["arch"] = "ShotVideoNetV6"
+    elif isinstance(net, ShotVideoNetV5):
+        params["arch"] = "ShotVideoNetV5"
+    else:
+        params["arch"] = "ShotVideoNet"
     params["model_path"] = str(resolved)
     if "frames" in checkpoint:
         params["frames"] = np.int32(checkpoint["frames"])
     if "size" in checkpoint:
         params["size"] = np.int32(checkpoint["size"])
+    if "rim_frames" in checkpoint:
+        params["rim_frames"] = np.int32(checkpoint["rim_frames"])
+    if "rim_size" in checkpoint:
+        params["rim_size"] = np.int32(checkpoint["rim_size"])
     return net, params
 
 
@@ -741,27 +940,79 @@ def frames_to_clip(frames, n_frames=CLIP_FRAMES, size=CLIP_SIZE):
     return (clip - IMAGENET_MEAN) / IMAGENET_STD
 
 
-def predict_clip(frames, net, params, device=None, kinematics=None):
-    """Return P(make) and whether that probability clears the threshold."""
+def extract_rim_crop_sequence(
+    frames,
+    rim=None,
+    n_frames=V6_RIM_FRAMES,
+    size=V6_RIM_SIZE,
+):
+    """Crop a tight rim+net window across the final `n_frames` of a shot clip."""
+    tail = frames[-min(len(frames), n_frames):] if frames else []
+    if not tail:
+        return np.zeros((n_frames, size, size, 3), dtype=np.uint8)
+    while len(tail) < n_frames:
+        tail = [tail[0]] + list(tail)
+    fh, fw = tail[0].shape[:2]
+    if rim is not None:
+        rad = max(14.0, float(rim["radius"]))
+        cx = float(rim["cx"])
+        cy = float(rim["cy"])
+        x1 = int(max(0, round(cx - 3.3 * rad)))
+        x2 = int(min(fw, round(cx + 3.3 * rad)))
+        y1 = int(max(0, round(cy - 2.3 * rad)))
+        y2 = int(min(fh, round(cy + 3.5 * rad)))
+    else:
+        x1, x2 = int(0.18 * fw), int(0.82 * fw)
+        y1, y2 = 0, int(0.52 * fh)
+    if x2 - x1 < 24:
+        mid = int(0.5 * (x1 + x2))
+        x1, x2 = max(0, mid - 24), min(fw, mid + 24)
+    if y2 - y1 < 24:
+        mid = int(0.5 * (y1 + y2))
+        y1, y2 = max(0, mid - 24), min(fh, mid + 24)
+    crops = []
+    for f in tail[:n_frames]:
+        crop = f[y1:y2, x1:x2]
+        if crop.size == 0:
+            crop = f
+        crops.append(cv2.resize(crop, (size, size)))
+    return np.stack(crops).astype(np.uint8)
+
+
+def predict_clip(frames, net, params, device=None, kinematics=None, rim=None, return_logit=False):
+    """Return P(make) (temperature-calibrated for V6) and threshold flag."""
     if device is None:
         device = training_device()
     net = net.to(device)
-    n_frames = int(params.get("frames", CLIP_FRAMES))
+    default_f = V6_FRAMES if isinstance(net, ShotVideoNetV6) else CLIP_FRAMES
+    n_frames = int(params.get("frames", default_f))
     size = int(params.get("size", CLIP_SIZE))
     clip = torch.tensor(frames_to_clip(frames, n_frames=n_frames, size=size), device=device).unsqueeze(0)
     with torch.no_grad():
-        if isinstance(net, ShotVideoNetV5):
+        if isinstance(net, ShotVideoNetV6):
+            kin_tensor = None
+            if kinematics is not None:
+                kin_tensor = torch.tensor(np.asarray(kinematics, dtype=np.float32), device=device).unsqueeze(0)
+            raw_logit = float(net(clip, None, kin_tensor).item())
+            temp = max(0.25, float(net.temperature.item()))
+            cal_logit = raw_logit / temp
+            probability = float(1.0 / (1.0 + np.exp(-cal_logit)))
+        elif isinstance(net, ShotVideoNetV5):
             kin_tensor = None
             if kinematics is not None:
                 kin_tensor = torch.tensor(
                     np.asarray(kinematics, dtype=np.float32),
                     device=device,
                 ).unsqueeze(0)
-            logits = net(clip, kin_tensor)
+            cal_logit = float(net(clip, kin_tensor).item())
+            probability = float(1.0 / (1.0 + np.exp(-cal_logit)))
         else:
-            logits = net(clip)
-        probability = float(torch.sigmoid(logits).item())
-    return probability, probability >= float(params["threshold"])
+            cal_logit = float(net(clip).item())
+            probability = float(1.0 / (1.0 + np.exp(-cal_logit)))
+    flag = probability >= float(params["threshold"])
+    if return_logit:
+        return probability, flag, cal_logit
+    return probability, flag
 
 
 TORSO_LINKS = ((5, 6), (11, 12), (5, 11), (6, 12))
@@ -1169,16 +1420,35 @@ class PoseTracker:
             self._draw_one(frame, self.shooter_box, self.kps, self.conf, active=True)
 
 
-class RimTracker:
-    """ROI-localized orange-rim tracker with person/ball exclusion and velocity smoothing."""
+_RIM_YOLO_CACHE = {}
 
-    def __init__(self):
+
+def _get_rim_yolo(weights=RIM_YOLO_WEIGHTS):
+    key = str(weights)
+    if key not in _RIM_YOLO_CACHE:
+        path = Path(weights)
+        if not path.is_file():
+            _RIM_YOLO_CACHE[key] = None
+        else:
+            from ultralytics import YOLO
+            _RIM_YOLO_CACHE[key] = YOLO(str(path))
+    return _RIM_YOLO_CACHE[key]
+
+
+class RimTracker:
+    """YOLO26n rim object detector + sub-pixel ring centering + ROI structural fallback."""
+
+    def __init__(self, use_yolo=True, rim_weights=RIM_YOLO_WEIGHTS, yolo_stride=2):
         self.rim = None
         self.vx = 0.0
         self.vy = 0.0
         self.missed = 0
         self.pending = None
         self.pending_hits = 0
+        self.use_yolo = bool(use_yolo)
+        self.rim_weights = rim_weights
+        self.yolo_stride = max(1, int(yolo_stride))
+        self.frame_idx = 0
 
     def reset(self):
         self.rim = None
@@ -1187,103 +1457,177 @@ class RimTracker:
         self.missed = 0
         self.pending = None
         self.pending_hits = 0
+        self.frame_idx = 0
 
-    def update(self, frame, ball_center=None, poses=None, det_people=None):
+    @staticmethod
+    def _box_to_rim(frame, box):
+        """Convert rim+net YOLO bounding box to (cx, cy, radius) with gentle ring alignment."""
         height, width = frame.shape[:2]
-        use_roi = self.rim is not None and self.missed <= 10
-        if use_roi:
-            px = self.rim["cx"] + self.vx
-            py = self.rim["cy"] + self.vy
-            half = max(100.0, 3.2 * self.rim["radius"], 0.14 * width)
-            x1 = max(0, int(px - half))
-            y1 = max(0, int(py - half))
-            x2 = min(width, int(px + half))
-            y2 = min(int(height * 0.82), int(py + half))
-            if x2 - x1 < 24 or y2 - y1 < 24:
-                use_roi = False
-        if not use_roi:
-            x1, y1, x2, y2 = 0, 0, width, int(height * 0.58)
-
-        roi = frame[y1:y2, x1:x2]
-        if roi.size == 0:
-            self.missed += 1
-            return self.rim
-
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        mask1 = cv2.inRange(hsv, (0, 115, 65), (15, 255, 255))
-        mask2 = cv2.inRange(hsv, (166, 115, 65), (180, 255, 255))
-        mask = cv2.bitwise_or(mask1, mask2)
-        k_size = 3 if width < 640 else 5
-        kernel = np.ones((k_size, k_size), np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        person_boxes = [p["box"] for p in (poses or [])] + list(det_people or [])
+        x1, y1, x2, y2 = (float(v) for v in box)
+        bw = max(6.0, x2 - x1)
+        bh = max(6.0, y2 - y1)
         max_dim = max(width, height)
-        min_area = max(12.0, 0.00010 * width * height)
-        min_bw = max(6, int(0.015 * width))
-        max_bw = int(0.18 * width)
+        cx = 0.5 * (x1 + x2)
+        cy = y1 + 0.24 * bh
+        radius = float(np.clip(0.44 * bw, 0.010 * max_dim, 0.080 * max_dim))
 
+        # Gentle sub-pixel orange ring refinement inside top 48% of the rim+net box
+        rx1, rx2 = max(0, int(x1)), min(width, int(x2))
+        ry1, ry2 = max(0, int(y1)), min(height, int(y1 + 0.48 * bh))
+        if rx2 - rx1 >= 8 and ry2 - ry1 >= 4:
+            crop = frame[ry1:ry2, rx1:rx2]
+            hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+            m1 = cv2.inRange(hsv, (0, 85, 50), (16, 255, 255))
+            m2 = cv2.inRange(hsv, (164, 85, 50), (180, 255, 255))
+            rmask = cv2.bitwise_or(m1, m2)
+            ys_r, xs_r = np.where(rmask > 0)
+            if len(ys_r) >= max(6, int(0.03 * crop.shape[0] * crop.shape[1])):
+                oy = float(ry1 + np.median(ys_r))
+                ox = float(rx1 + np.median(xs_r))
+                if abs(oy - cy) < 0.22 * bh:
+                    cy = 0.55 * cy + 0.45 * oy
+                if abs(ox - cx) < 0.16 * bw:
+                    cx = 0.70 * cx + 0.30 * ox
+        return {"cx": float(cx), "cy": float(cy), "radius": float(radius)}
+
+    def _yolo_candidate(self, frame, rim_det_result=None, ball_center=None, person_boxes=None):
+        height, width = frame.shape[:2]
+        res = rim_det_result
+        if res is None and self.use_yolo:
+            need_run = (
+                self.rim is None
+                or self.missed > 0
+                or (self.frame_idx % self.yolo_stride == 0)
+            )
+            if need_run:
+                rim_m = _get_rim_yolo(self.rim_weights)
+                if rim_m is not None:
+                    conf_th = 0.16 if self.rim is not None else 0.24
+                    res = rim_m.predict(
+                        frame,
+                        conf=conf_th,
+                        imgsz=640,
+                        device=training_device(),
+                        verbose=False,
+                    )[0]
+        if res is None or res.boxes is None or len(res.boxes) == 0:
+            return None
+
+        xyxy = res.boxes.xyxy.cpu().numpy()
+        confs = res.boxes.conf.cpu().numpy() if res.boxes.conf is not None else np.ones(len(xyxy))
         best = None
-        for contour in contours:
-            area = float(cv2.contourArea(contour))
-            if area < min_area:
+        for box, conf in zip(xyxy, confs):
+            x1, y1, x2, y2 = (float(v) for v in box)
+            if y1 > 0.54 * height or (x2 - x1) < 6 or (y2 - y1) < 6:
                 continue
-            bx, by, bw, bh = cv2.boundingRect(contour)
-            if bw < min_bw or bw > max_bw or bh < 3:
+            cand = self._box_to_rim(frame, (x1, y1, x2, y2))
+            cx, cy, rad = cand["cx"], cand["cy"], cand["radius"]
+            if person_boxes and any((pb[0] <= cx <= pb[2] and pb[1] <= cy <= pb[1] + 0.65 * (pb[3] - pb[1])) for pb in person_boxes):
                 continue
-            aspect = bw / max(1.0, float(bh))
-            if aspect < 1.05 or aspect > 6.5:
-                continue
-            cx = float(x1 + bx + 0.5 * bw)
-            cy = float(y1 + by + 0.5 * bh)
-            if cy < 0.005 * height or cy > 0.56 * height:
-                continue
-            radius = float(np.clip(0.5 * bw, 0.010 * max_dim, 0.080 * max_dim))
-
-            if ball_center is not None and np.hypot(cx - ball_center[0], cy - ball_center[1]) < max(18.0, 1.4 * radius):
-                continue
-            if any((pb[0] <= cx <= pb[2] and pb[1] <= cy <= pb[1] + 0.65 * (pb[3] - pb[1])) for pb in person_boxes):
-                continue
-
-            nx1 = max(0, int(cx - 1.3 * radius))
-            nx2 = min(width, int(cx + 1.3 * radius))
-            ny1 = max(0, int(cy + 0.15 * radius))
-            ny2 = min(height, int(cy + 2.8 * radius))
-            net_score = 0.0
-            if ny2 - ny1 >= 6 and nx2 - nx1 >= 6:
-                net_bgr = frame[ny1:ny2, nx1:nx2]
-                net_hsv = cv2.cvtColor(net_bgr, cv2.COLOR_BGR2HSV)
-                white = float(np.mean(cv2.inRange(net_hsv, (0, 0, 110), (180, 90, 255)) > 0))
-                edges = float(np.mean(cv2.Canny(cv2.cvtColor(net_bgr, cv2.COLOR_BGR2GRAY), 40, 120) > 0))
-                if self.rim is None and edges < 0.020:
-                    continue
-                net_score = (0.4 + white) * (0.2 + 6.0 * edges)
-
-            side = 1.0 - min(cx, width - cx) / (0.5 * width + 1e-6)
-            score = (radius ** 0.85) * (0.3 + net_score) * (0.35 + side) + 0.015 * area
+            score = float(conf) * ((x2 - x1) ** 0.25)
             if self.rim is not None:
                 pred_x = self.rim["cx"] + self.vx
                 pred_y = self.rim["cy"] + self.vy
-                score -= 0.05 * float(np.hypot(cx - pred_x, cy - pred_y))
+                score -= 0.004 * float(np.hypot(cx - pred_x, cy - pred_y))
             if best is None or score > best[0]:
-                best = (score, {"cx": cx, "cy": cy, "radius": radius})
+                best = (score, cand)
+        return best[1] if best is not None else None
 
-        if best is None:
+    def update(self, frame, ball_center=None, poses=None, det_people=None, rim_det_result=None):
+        self.frame_idx += 1
+        height, width = frame.shape[:2]
+        person_boxes = [p["box"] for p in (poses or [])] + list(det_people or [])
+        cand = self._yolo_candidate(frame, rim_det_result=rim_det_result, ball_center=ball_center, person_boxes=person_boxes)
+
+        if cand is None:
+            # Structural HSV + net verification fallback (ROI-restricted when locked)
+            use_roi = self.rim is not None and self.missed <= 12
+            if use_roi:
+                px = self.rim["cx"] + self.vx
+                py = self.rim["cy"] + self.vy
+                half = max(90.0, 3.0 * self.rim["radius"], 0.14 * width)
+                x1 = max(0, int(px - half))
+                y1 = max(0, int(py - half))
+                x2 = min(width, int(px + half))
+                y2 = min(int(height * 0.60), int(py + half))
+                if x2 - x1 < 24 or y2 - y1 < 24:
+                    use_roi = False
+            if not use_roi:
+                x1, y1, x2, y2 = 0, 0, width, int(height * 0.48)
+
+            roi = frame[y1:y2, x1:x2]
+            if roi.size > 0:
+                hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+                s_min = 80 if use_roi else 110
+                mask1 = cv2.inRange(hsv, (0, s_min, 55), (15, 255, 255))
+                mask2 = cv2.inRange(hsv, (165, s_min, 55), (180, 255, 255))
+                mask = cv2.bitwise_or(mask1, mask2)
+                mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((2, 7), np.uint8))
+                mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+                contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+                max_dim = max(width, height)
+                min_area = max(12.0, 0.00005 * width * height)
+                min_bw = max(8, int(0.015 * width))
+                max_bw = int(0.18 * width)
+                best = None
+                for contour in contours:
+                    area = float(cv2.contourArea(contour))
+                    if area < min_area:
+                        continue
+                    bx, by, bw, bh = cv2.boundingRect(contour)
+                    if bw < min_bw or bw > max_bw or bh < 3:
+                        continue
+                    aspect = bw / max(1.0, float(bh))
+                    if aspect < 1.2 or aspect > 7.5:
+                        continue
+                    cx = float(x1 + bx + 0.5 * bw)
+                    cy = float(y1 + by + 0.5 * bh)
+                    if cy < 0.005 * height or cy > 0.48 * height:
+                        continue
+                    radius = float(np.clip(0.5 * bw, 0.010 * max_dim, 0.080 * max_dim))
+                    if ball_center is not None and np.hypot(cx - ball_center[0], cy - ball_center[1]) < max(18.0, 1.4 * radius):
+                        continue
+                    if any((pb[0] <= cx <= pb[2] and pb[1] <= cy <= pb[1] + 0.65 * (pb[3] - pb[1])) for pb in person_boxes):
+                        continue
+
+                    nx1 = max(0, int(cx - 1.2 * radius))
+                    nx2 = min(width, int(cx + 1.2 * radius))
+                    ny1 = max(0, int(cy + 0.15 * radius))
+                    ny2 = min(height, int(cy + 2.5 * radius))
+                    net_score = 0.0
+                    if ny2 - ny1 >= 6 and nx2 - nx1 >= 6:
+                        net_bgr = frame[ny1:ny2, nx1:nx2]
+                        net_hsv = cv2.cvtColor(net_bgr, cv2.COLOR_BGR2HSV)
+                        white = float(np.mean(cv2.inRange(net_hsv, (0, 0, 110), (180, 90, 255)) > 0))
+                        edges = float(np.mean(cv2.Canny(cv2.cvtColor(net_bgr, cv2.COLOR_BGR2GRAY), 40, 120) > 0))
+                        if self.rim is None and edges < 0.030:
+                            continue
+                        net_score = (0.4 + white) * (0.2 + 6.0 * edges)
+                    side = 1.0 - min(cx, width - cx) / (0.5 * width + 1e-6)
+                    score = (radius ** 0.85) * (0.3 + net_score) * (0.35 + side) + 0.012 * area
+                    if self.rim is not None:
+                        pred_x = self.rim["cx"] + self.vx
+                        pred_y = self.rim["cy"] + self.vy
+                        score -= 0.05 * float(np.hypot(cx - pred_x, cy - pred_y))
+                    if best is None or score > best[0]:
+                        best = (score, {"cx": cx, "cy": cy, "radius": radius})
+                if best is not None:
+                    cand = best[1]
+
+        if cand is None:
             self.missed += 1
-            if self.rim is not None and self.missed <= 12:
-                self.rim["cx"] = float(np.clip(self.rim["cx"] + 0.7 * self.vx, 0.0, float(width)))
-                self.rim["cy"] = float(np.clip(self.rim["cy"] + 0.7 * self.vy, 0.0, float(height)))
-            elif self.missed > 24:
+            if self.rim is not None and self.missed <= 18:
+                self.rim["cx"] = float(np.clip(self.rim["cx"] + 0.5 * self.vx, 0.0, float(width)))
+                self.rim["cy"] = float(np.clip(self.rim["cy"] + 0.5 * self.vy, 0.0, float(height)))
+            elif self.missed > 32:
                 self.reset()
             return self.rim
 
-        cand = best[1]
         if self.rim is not None:
             jump = float(np.hypot(cand["cx"] - self.rim["cx"], cand["cy"] - self.rim["cy"]))
             if jump > max(85.0, 0.22 * width):
-                if self.pending is not None and np.hypot(cand["cx"] - self.pending["cx"], cand["cy"] - self.pending["cy"]) < 40.0:
+                if self.pending is not None and np.hypot(cand["cx"] - self.pending["cx"], cand["cy"] - self.pending["cy"]) < 45.0:
                     self.pending_hits += 1
                 else:
                     self.pending = cand
@@ -1296,9 +1640,9 @@ class RimTracker:
             self.vx = 0.30 * (cand["cx"] - self.rim["cx"]) + 0.70 * self.vx
             self.vy = 0.30 * (cand["cy"] - self.rim["cy"]) + 0.70 * self.vy
             self.rim = {
-                "cx": float(0.35 * cand["cx"] + 0.65 * self.rim["cx"]),
-                "cy": float(0.35 * cand["cy"] + 0.65 * self.rim["cy"]),
-                "radius": float(0.20 * cand["radius"] + 0.80 * self.rim["radius"]),
+                "cx": float(0.40 * cand["cx"] + 0.60 * self.rim["cx"]),
+                "cy": float(0.40 * cand["cy"] + 0.60 * self.rim["cy"]),
+                "radius": float(0.30 * cand["radius"] + 0.70 * self.rim["radius"]),
             }
         else:
             self.rim = cand
@@ -1717,6 +2061,614 @@ def evaluate_v5(model_path=None, cutoff=0.80, batch_size=8, seed=0, kinematics_p
     return _eval_v5_loader(net, test_rows, test_kin, cutoff=cutoff, batch_size=batch_size, device=device, threshold=float(params.get("threshold", 0.5)))
 
 
+def summarize_v6_kinematics(frames_bgr, points, pose_history, rim, frame_shape, shooter_box=None):
+    """Build the 18-dim Iteration 6 rim-anchored kinematic/motion/trajectory vector."""
+    vec = np.zeros(V6_KIN_DIM, dtype=np.float32)
+    height, width = frame_shape[:2]
+    total_frames = max(len(frames_bgr), 1)
+
+    vec[0] = 1.0 if rim is not None else 0.0
+    if rim is not None:
+        vec[1] = float(np.clip(rim["cx"] / max(width, 1), 0.0, 1.0))
+        vec[2] = float(np.clip(rim["cy"] / max(height, 1), 0.0, 1.0))
+        vec[3] = float(np.clip(rim["radius"] / max(width, 1), 0.0, 0.25))
+        if shooter_box is not None:
+            scx = 0.5 * (shooter_box[0] + shooter_box[2])
+            scy = shooter_box[1] + 0.35 * (shooter_box[3] - shooter_box[1])
+            vec[4] = float(np.clip((scx - rim["cx"]) / max(0.25 * width, 1.0), -4.0, 4.0))
+            vec[5] = float(np.clip(np.hypot(scx - rim["cx"], scy - rim["cy"]) / max(width, 1), 0.0, 2.0))
+
+    poses = [p for p in (pose_history or []) if p is not None]
+    vec[6] = float(np.clip(len(poses) / total_frames, 0.0, 1.0))
+    if poses:
+        elbows = [p["elbow_angle"] for p in poses if p.get("elbow_angle") is not None]
+        shoulders = [p["shoulder_angle"] for p in poses if p.get("shoulder_angle") is not None]
+        knees = [p["knee_angle"] for p in poses if p.get("knee_angle") is not None]
+        above_head = [1.0 if p.get("wrist_above_head") else 0.0 for p in poses]
+        if elbows:
+            vec[7] = float(np.clip(elbows[-1] / 180.0, 0.0, 1.0))
+            vec[8] = float(np.clip((max(elbows) - min(elbows)) / 180.0, 0.0, 1.0))
+        if shoulders:
+            vec[9] = float(np.clip(shoulders[-1] / 180.0, 0.0, 1.0))
+        if knees:
+            vec[10] = float(np.clip(min(knees) / 180.0, 0.0, 1.0))
+        vec[11] = float(np.mean(above_head))
+
+    # Rim-zone pixel motion in final 4 frames (captures ball entry & net disturbance)
+    if len(frames_bgr) >= 3:
+        tail = frames_bgr[-min(4, len(frames_bgr)):]
+        fh, fw = tail[0].shape[:2]
+        if rim is not None:
+            rad = max(12.0, float(rim["radius"]))
+            x1 = max(0, int(rim["cx"] - 1.5 * rad))
+            x2 = min(fw, int(rim["cx"] + 1.5 * rad))
+            y_top = max(0, int(rim["cy"] - 1.5 * rad))
+            y_mid = int(np.clip(rim["cy"], y_top + 2, fh - 2))
+            y_bot = min(fh, int(rim["cy"] + 2.2 * rad))
+        else:
+            x1, x2 = int(0.25 * fw), int(0.75 * fw)
+            y_top, y_mid, y_bot = 0, int(0.22 * fh), int(0.45 * fh)
+        if x2 - x1 >= 6 and y_bot - y_top >= 6:
+            diffs_top, diffs_bot = [], []
+            for a_f, b_f in zip(tail[:-1], tail[1:]):
+                g1 = cv2.cvtColor(a_f[y_top:y_bot, x1:x2], cv2.COLOR_BGR2GRAY).astype(np.float32)
+                g2 = cv2.cvtColor(b_f[y_top:y_bot, x1:x2], cv2.COLOR_BGR2GRAY).astype(np.float32)
+                d = np.abs(g2 - g1) / 255.0
+                split_r = max(1, y_mid - y_top)
+                diffs_top.append(float(np.mean(d[:split_r])))
+                diffs_bot.append(float(np.mean(d[split_r:])))
+            m_top = float(np.mean(diffs_top)) if diffs_top else 0.0
+            m_bot = float(np.mean(diffs_bot)) if diffs_bot else 0.0
+            vec[12] = float(np.clip((m_top + m_bot) * 4.0, 0.0, 1.0))
+            vec[13] = float(np.clip(m_top / max(m_top + m_bot, 1e-4), 0.0, 1.0))
+
+    vec[14] = float(np.clip(len(points) / total_frames, 0.0, 1.0))
+    shot = None
+    if rim is not None and len(points) >= 3:
+        xs, ys = zip(*points)
+        shot = trajectory_features(xs, ys, rim)
+        if shot is not None:
+            f = shot["features"]
+            vec[15] = float(np.clip(f[3], 0.0, 1.0))
+            vec[16] = float(np.clip(f[2], -8.0, 8.0))
+            a, b, _c = (float(v) for v in shot["coef"])
+            slope = 2.0 * a * f[2] + b
+            vec[17] = float(np.degrees(np.arctan(abs(slope))) / 90.0)
+    return vec, shot
+
+
+def _encode_clip_jpeg_blob(frames_bgr, rim, n_global=V6_CACHE_FRAMES, size_global=CLIP_SIZE, n_rim=V6_RIM_FRAMES, size_rim=V6_RIM_SIZE):
+    g_blobs = []
+    for f in frames_bgr[:n_global]:
+        rs = f if f.shape[:2] == (size_global, size_global) else cv2.resize(f, (size_global, size_global))
+        ok, buf = cv2.imencode(".jpg", rs, [cv2.IMWRITE_JPEG_QUALITY, 86])
+        g_blobs.append(buf.tobytes() if ok else b"")
+    rim_crops = extract_rim_crop_sequence(frames_bgr, rim=rim, n_frames=n_rim, size=size_rim)
+    r_blobs = []
+    for rc in rim_crops:
+        ok, buf = cv2.imencode(".jpg", rc, [cv2.IMWRITE_JPEG_QUALITY, 88])
+        r_blobs.append(buf.tobytes() if ok else b"")
+    return g_blobs, r_blobs
+
+
+def build_v6_cache(
+    rows,
+    cutoff=0.80,
+    cache_dir=None,
+    kin_out_path=None,
+    chunk_clips=16,
+):
+    """Stream-extract 12 global JPEGs + 8 rim-zoom JPEGs + 18-dim kinematics for all clips."""
+    import gc
+    import struct
+    from ultralytics import YOLO
+
+    cache_dir = Path(cache_dir) if cache_dir is not None else (ROOT / "data" / "processed" / f"v6_cache_cut{int(round(cutoff * 100))}")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    bin_path = cache_dir / "clips.bin"
+    idx_path = cache_dir / "index.npz"
+    kin_path = Path(kin_out_path) if kin_out_path is not None else (ROOT / "models" / f"v6_kinematics_cut{int(round(cutoff * 100))}.npz")
+
+    want_paths = [str(p) for p, _ in rows]
+    if bin_path.is_file() and idx_path.is_file() and kin_path.is_file():
+        idx_d = np.load(idx_path, allow_pickle=False)
+        kin_d = np.load(kin_path, allow_pickle=False)
+        if idx_d["paths"].tolist() == want_paths and kin_d["paths"].tolist() == want_paths:
+            return cache_dir, kin_d["kinematics"].astype(np.float32)
+
+    device = training_device()
+    rim_model = _get_rim_yolo(RIM_YOLO_WEIGHTS)
+    pose_model = YOLO(_resolve_weights(YOLO26_POSE_WEIGHTS))
+    det_model = YOLO(_resolve_weights(YOLO26_DET_WEIGHTS))
+    ball_cls = [idx for idx, name in det_model.names.items() if name in ("person", "sports ball")] or None
+
+    kin_vectors = []
+    offsets = []
+    lengths = []
+    total = len(rows)
+    cursor = 0
+
+    with bin_path.open("wb") as fh:
+        for start in range(0, total, chunk_clips):
+            chunk = rows[start:start + chunk_clips]
+            raw_list = [_grab_clip_frames(p, cutoff=cutoff, n_frames=V6_CACHE_FRAMES) for p, _ in chunk]
+
+            # Batch YOLO rim on 2 key frames per clip + pose on 4 frames + ball on last 8 frames
+            rim_inputs = [fs[idx] for fs in raw_list if fs is not None for idx in (5, 11)]
+            pose_inputs = [fs[idx] for fs in raw_list if fs is not None for idx in (2, 5, 8, 11)]
+            det_inputs = [fs[idx] for fs in raw_list if fs is not None for idx in range(4, 12)]
+
+            if rim_model is not None and rim_inputs:
+                rr = rim_model.predict(rim_inputs, conf=0.14, imgsz=640, device=device, batch=32, verbose=False)
+            else:
+                rr = []
+            pr = pose_model.predict(pose_inputs, conf=0.20, imgsz=320, device=device, batch=32, verbose=False) if pose_inputs else []
+            dr = det_model.predict(det_inputs, conf=0.10, imgsz=480, device=device, classes=ball_cls, batch=32, verbose=False) if det_inputs else []
+
+            r_off, p_off, d_off = 0, 0, 0
+            for fs in raw_list:
+                if fs is None:
+                    kin_vectors.append(np.zeros(V6_KIN_DIM, dtype=np.float32))
+                    offsets.append(cursor)
+                    lengths.append(0)
+                    continue
+
+                # Track rim from YOLO26n (with structural fallback)
+                rt = RimTracker(use_yolo=True)
+                rim_cand = None
+                if rim_model is not None:
+                    for ri in (0, 1):
+                        res_r = rr[r_off + ri]
+                        rim_cand = rt.update(fs[5 if ri == 0 else 11], rim_det_result=res_r)
+                    r_off += 2
+                else:
+                    rim_cand = rt.update(fs[7])
+
+                pose_tracker = PoseTracker()
+                pose_hist = []
+                for pi in range(4):
+                    poses = _extract_poses(pr[p_off + pi])
+                    k = pose_tracker.update(poses)
+                    if k is not None:
+                        pose_hist.append(k)
+                p_off += 4
+
+                ball_tracker = BallTracker()
+                pts = []
+                for di in range(8):
+                    b_res = dr[d_off + di]
+                    dp = _people(b_res)
+                    bc = ball_tracker.update(fs[4 + di], b_res, det_people=dp, conf_min=0.10, strict_conf=0.10)
+                    if bc is not None:
+                        pts.append(bc)
+                d_off += 8
+
+                vec, _shot = summarize_v6_kinematics(
+                    fs,
+                    pts,
+                    pose_hist,
+                    rim_cand,
+                    fs[0].shape,
+                    shooter_box=pose_tracker.shooter_box,
+                )
+                kin_vectors.append(vec)
+
+                g_blobs, r_blobs = _encode_clip_jpeg_blob(fs, rim_cand)
+                rec_bytes = bytearray()
+                blobs = g_blobs + r_blobs
+                rec_bytes.extend(struct.pack("<I", len(blobs)))
+                for b in blobs:
+                    rec_bytes.extend(struct.pack("<I", len(b)))
+                    rec_bytes.extend(b)
+                fh.write(rec_bytes)
+                offsets.append(cursor)
+                lengths.append(len(rec_bytes))
+                cursor += len(rec_bytes)
+
+            del raw_list, rim_inputs, pose_inputs, det_inputs, rr, pr, dr
+            done = min(start + chunk_clips, total)
+            if done % 80 == 0 or done == total:
+                gc.collect()
+                _maybe_empty_cache(device)
+            if done % 400 == 0 or done == total:
+                print(f"[v6 cache cut={int(round(cutoff * 100))}%] {done}/{total}", flush=True)
+
+    kin_mat = np.stack(kin_vectors).astype(np.float32)
+    kin_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        kin_path,
+        kinematics=kin_mat,
+        paths=np.array(want_paths),
+        cutoff=np.float32(cutoff),
+    )
+    np.savez_compressed(
+        idx_path,
+        paths=np.array(want_paths),
+        offsets=np.asarray(offsets, dtype=np.int64),
+        lengths=np.asarray(lengths, dtype=np.int32),
+        cutoff=np.float32(cutoff),
+    )
+    return cache_dir, kin_mat
+
+
+def _decode_v6_record(fh, offset, length, augment=False, rng=None, kin_vec=None):
+    import struct
+
+    kin_out = None if kin_vec is None else np.array(kin_vec, dtype=np.float32, copy=True)
+    if length <= 0:
+        g_arr = np.zeros((V6_FRAMES, 3, CLIP_SIZE, CLIP_SIZE), dtype=np.float32)
+        return (g_arr, None, kin_out) if kin_vec is not None else (g_arr, None)
+    fh.seek(int(offset))
+    buf = fh.read(int(length))
+    pos = 4
+    n_blobs = struct.unpack_from("<I", buf, 0)[0]
+    pick = {0, 2, 3, 5, 6, 8, 9, 11} if n_blobs >= 12 else set(range(V6_FRAMES))
+    imgs = []
+    for bi in range(n_blobs):
+        blen = struct.unpack_from("<I", buf, pos)[0]
+        pos += 4
+        if bi in pick:
+            if blen > 0:
+                arr = np.frombuffer(buf, dtype=np.uint8, count=blen, offset=pos)
+                dec = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            else:
+                dec = None
+            imgs.append(dec)
+        pos += blen
+
+    if rng is None:
+        rng = np.random.default_rng()
+    flip = augment and rng.random() < 0.5
+    gain = float(rng.uniform(0.85, 1.15)) if (augment and rng.random() < 0.55) else 1.0
+    bias = float(rng.uniform(-0.04, 0.04)) if (augment and rng.random() < 0.40) else 0.0
+
+    if kin_out is not None and augment and flip:
+        if kin_out[0] > 0.5:
+            kin_out[1] = float(np.clip(1.0 - kin_out[1], 0.0, 1.0))
+        kin_out[4] = -kin_out[4]
+
+    out = []
+    last = np.zeros((CLIP_SIZE, CLIP_SIZE, 3), dtype=np.uint8)
+    for im in imgs[:V6_FRAMES]:
+        if im is None:
+            im = last
+        else:
+            last = im
+        if im.shape[:2] != (CLIP_SIZE, CLIP_SIZE):
+            im = cv2.resize(im, (CLIP_SIZE, CLIP_SIZE))
+        if flip:
+            im = im[:, ::-1, :]
+        rgb = cv2.cvtColor(im, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        if gain != 1.0 or bias != 0.0:
+            rgb = np.clip(rgb * gain + bias, 0.0, 1.0)
+        out.append(rgb)
+    while len(out) < V6_FRAMES:
+        out.append(out[-1] if out else np.zeros((CLIP_SIZE, CLIP_SIZE, 3), dtype=np.float32))
+    arr = np.transpose(np.stack(out[:V6_FRAMES]), (0, 3, 1, 2))
+    g_arr = (arr - IMAGENET_MEAN) / IMAGENET_STD
+    return (g_arr, None, kin_out) if kin_vec is not None else (g_arr, None)
+
+
+def _eval_v6_cache(net, indices, labels, types, kin_mat, bin_path, offsets, lengths, batch_size, device, threshold=0.5):
+    import gc
+
+    net.eval()
+    probs, logits_all, actuals, kept_types = [], [], [], []
+    temp = max(0.25, float(net.temperature.item()))
+    with bin_path.open("rb") as fh, torch.no_grad():
+        for start in range(0, len(indices), batch_size):
+            sl = indices[start:start + batch_size]
+            gs, ks, ls, ts = [], [], [], []
+            for idx in sl:
+                g_a, _ = _decode_v6_record(fh, offsets[idx], lengths[idx], augment=False)
+                gs.append(g_a)
+                ks.append(kin_mat[idx])
+                ls.append(labels[idx])
+                ts.append(types[idx])
+            g_t = torch.tensor(np.stack(gs), device=device)
+            k_t = torch.tensor(np.stack(ks), device=device)
+            out_logit = net(g_t, None, k_t)
+            logits_np = out_logit.cpu().numpy()
+            logits_all.extend(logits_np.tolist())
+            probs.extend((1.0 / (1.0 + np.exp(-logits_np / temp))).tolist())
+            actuals.extend(ls)
+            kept_types.extend(ts)
+            del g_t, k_t
+            if (start // batch_size) % 30 == 0:
+                gc.collect()
+                _maybe_empty_cache(device)
+
+    probs_np = np.asarray(probs, dtype=float)
+    logits_np = np.asarray(logits_all, dtype=float)
+    actuals_np = np.asarray(actuals, dtype=float)
+    report = _counts(probs_np >= threshold, actuals_np)
+    report["mean_probability_makes"] = float(probs_np[actuals_np == 1.0].mean()) if (actuals_np == 1.0).any() else 0.0
+    report["mean_probability_misses"] = float(probs_np[actuals_np == 0.0].mean()) if (actuals_np == 0.0).any() else 0.0
+    # Calibration metrics: Brier score & log loss
+    eps = 1e-6
+    p_clip = np.clip(probs_np, eps, 1.0 - eps)
+    report["brier_score"] = float(np.mean((probs_np - actuals_np) ** 2))
+    report["nll"] = float(-np.mean(actuals_np * np.log(p_clip) + (1.0 - actuals_np) * np.log(1.0 - p_clip)))
+    by_type = {}
+    for st in sorted(set(kept_types)):
+        mask = np.array([t == st for t in kept_types])
+        by_type[st] = _counts(probs_np[mask] >= threshold, actuals_np[mask])
+    report["by_type"] = by_type
+    return report, logits_np, probs_np, actuals_np
+
+
+def _fit_temperature(logits_np, labels_np):
+    """Find scalar temperature T > 0 minimizing validation NLL."""
+    from scipy.optimize import minimize_scalar
+
+    y = np.asarray(labels_np, dtype=float)
+    z = np.asarray(logits_np, dtype=float)
+
+    def nll(t):
+        p = 1.0 / (1.0 + np.exp(-np.clip(z / max(t, 0.2), -20.0, 20.0)))
+        p = np.clip(p, 1e-6, 1.0 - 1e-6)
+        return -float(np.mean(y * np.log(p) + (1.0 - y) * np.log(1.0 - p)))
+
+    res = minimize_scalar(nll, bounds=(0.5, 4.0), method="bounded")
+    return float(res.x)
+
+
+def train_v6(
+    cutoff=0.80,
+    epochs=8,
+    batch_size=16,
+    lr=1.5e-4,
+    seed=0,
+    cache_dir=None,
+    kinematics_path=None,
+    model_path=None,
+    freeze_early=True,
+    clean_cache_after=False,
+):
+    """Train dual-stream ShotVideoNetV6 on all 10,311 Basketball-51 clips with temperature calibration."""
+    import gc
+    import shutil
+    import time
+
+    device = training_device()
+    train_rows, test_rows, test_v5_subset = _split_rows_v6(seed=seed)
+    # Hold out 10% of train_rows cleanly for checkpoint selection + temperature calibration (zero leakage into test!)
+    rng = np.random.default_rng(seed + 106)
+    tr_perm = rng.permutation(len(train_rows))
+    val_count = int(0.10 * len(train_rows))
+    val_sub = [train_rows[int(i)] for i in tr_perm[:val_count]]
+    fit_sub = [train_rows[int(i)] for i in tr_perm[val_count:]]
+
+    all_rows = fit_sub + val_sub + test_rows
+    cache_path, kin_all = build_v6_cache(
+        all_rows,
+        cutoff=cutoff,
+        cache_dir=cache_dir,
+        kin_out_path=kinematics_path,
+    )
+    bin_path = cache_path / "clips.bin"
+    idx_d = np.load(cache_path / "index.npz", allow_pickle=False)
+    offsets = idx_d["offsets"]
+    lengths = idx_d["lengths"]
+    labels_all = [float(y) for _, y in all_rows]
+    types_all = [_shot_type(p) for p, _ in all_rows]
+
+    n_fit = len(fit_sub)
+    n_val = len(val_sub)
+    fit_indices = np.arange(0, n_fit)
+    val_indices = np.arange(n_fit, n_fit + n_val)
+    test_indices = np.arange(n_fit + n_val, len(all_rows))
+    v5_set = {str(p) for p, _ in test_v5_subset}
+    v5_indices = np.array([int(i) for i in test_indices if str(all_rows[int(i)][0]) in v5_set], dtype=int)
+
+    torch.manual_seed(seed)
+    net = ShotVideoNetV6(pretrained=True, kin_dim=V6_KIN_DIM).to(device)
+    if freeze_early:
+        for name, param in net.backbone.named_parameters():
+            if not name.startswith(("layer3.", "layer4.")):
+                param.requires_grad_(False)
+
+    fit_kin = kin_all[fit_indices]
+    mean = fit_kin.mean(axis=0).astype(np.float32)
+    std = np.maximum(fit_kin.std(axis=0), 1e-3).astype(np.float32)
+    net.kin_mean.copy_(torch.from_numpy(mean).to(device))
+    net.kin_std.copy_(torch.from_numpy(std).to(device))
+
+    bb_params = [p for p in net.backbone.parameters() if p.requires_grad]
+    bb_ids = {id(p) for p in bb_params}
+    head_params = [p for p in net.parameters() if p.requires_grad and id(p) not in bb_ids]
+    optimizer = torch.optim.AdamW(
+        [{"params": bb_params, "lr": lr * 0.45}, {"params": head_params, "lr": lr}],
+        weight_decay=3e-4,
+    )
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+    loss_fn = nn.BCEWithLogitsLoss(reduction="none")
+
+    # Mitigate 1-class folder partitions (dataset 4 FT1/3P0, dataset 3 3P0) & balance within shot types
+    base_w = np.ones(n_fit, dtype=np.float32)
+    cell_sum = {}
+    type_sum = {}
+    for idx in range(n_fit):
+        st = types_all[idx]
+        lbl = int(labels_all[idx] >= 0.5)
+        fd_name = fit_sub[idx][0].parent.parent.name
+        w0 = 0.20 if (
+            (fd_name == "Basketball_51 dataset 4" and st in ("ft", "3p"))
+            or (fd_name == "Basketball_51 dataset 3" and st == "3p")
+        ) else (1.35 if (fd_name == "Basketball_51 dataset" and st == "ft") else 1.0)
+        base_w[idx] = w0
+        cell_sum[(st, lbl)] = cell_sum.get((st, lbl), 0.0) + w0
+        type_sum[st] = type_sum.get(st, 0.0) + w0
+    fit_weights = np.ones(n_fit, dtype=np.float32)
+    for idx in range(n_fit):
+        st = types_all[idx]
+        lbl = int(labels_all[idx] >= 0.5)
+        w_bal = (0.5 * type_sum[st]) / max(cell_sum[(st, lbl)], 1e-4)
+        fit_weights[idx] = float(base_w[idx] * np.clip(0.65 * w_bal + 0.35, 0.45, 2.2))
+    fit_weights /= max(float(fit_weights.mean()), 1e-6)
+
+    losses = []
+    val_accs = []
+    best_val_score = -1.0
+    best_val_acc = -1.0
+    best_state = None
+    t0 = time.perf_counter()
+    print(
+        f"Training ShotVideoNetV6 on {device}: fit={n_fit}, val={n_val}, test={len(test_indices)} (v5_sub={len(v5_indices)}), cutoff={cutoff:.0%}",
+        flush=True,
+    )
+
+    from sklearn.metrics import roc_auc_score
+    for epoch in range(epochs):
+        order = rng.permutation(fit_indices)
+        net.train()
+        running = 0.0
+        seen = 0
+        with bin_path.open("rb") as fh:
+            for step, start in enumerate(range(0, len(order), batch_size), start=1):
+                sl = order[start:start + batch_size]
+                gs, ks, ls, ws = [], [], [], []
+                for idx in sl:
+                    g_a, _r_a, k_aug = _decode_v6_record(
+                        fh,
+                        offsets[idx],
+                        lengths[idx],
+                        augment=True,
+                        rng=rng,
+                        kin_vec=kin_all[idx],
+                    )
+                    gs.append(g_a)
+                    ks.append(k_aug)
+                    ls.append(labels_all[idx])
+                    ws.append(fit_weights[idx])
+                g_t = torch.tensor(np.stack(gs), device=device)
+                k_t = torch.tensor(np.stack(ks), device=device)
+                y_raw = torch.tensor(ls, dtype=torch.float32, device=device)
+                w_t = torch.tensor(ws, dtype=torch.float32, device=device)
+                y_smooth = y_raw * 0.98 + 0.01
+
+                optimizer.zero_grad()
+                out_l, g_l, _f_l = net(g_t, None, k_t, return_aux=True)
+                per_ex = 0.70 * loss_fn(out_l, y_smooth) + 0.30 * loss_fn(g_l, y_smooth)
+                loss = (per_ex * w_t).mean()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
+                optimizer.step()
+
+                running += float(loss.detach().cpu()) * len(ls)
+                seen += len(ls)
+                del g_t, k_t, y_raw, w_t, y_smooth, out_l, g_l, _f_l, per_ex, loss
+                if step % 60 == 0:
+                    gc.collect()
+                    _maybe_empty_cache(device)
+
+        scheduler.step()
+        epoch_loss = running / max(seen, 1)
+        losses.append(epoch_loss)
+        val_rep, _val_l, val_probs, val_act = _eval_v6_cache(net, val_indices, labels_all, types_all, kin_all, bin_path, offsets, lengths, batch_size, device)
+        val_acc = float(val_rep["accuracy"])
+        val_auc = float(roc_auc_score(val_act, val_probs))
+        val_score = 0.65 * val_auc + 0.35 * val_acc
+        val_accs.append(val_acc)
+        if val_score > best_val_score:
+            best_val_score = val_score
+            best_val_acc = val_acc
+            best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+        mins = (time.perf_counter() - t0) / 60.0
+        print(
+            f"[v6 cut={int(round(cutoff*100))}%] epoch {epoch + 1}/{epochs}  loss={epoch_loss:.4f}  val_acc={val_acc:.1%}  val_auc={val_auc:.4f}  {mins:.1f}m",
+            flush=True,
+        )
+        gc.collect()
+        _maybe_empty_cache(device)
+
+    if best_state is not None:
+        net.load_state_dict(best_state)
+    net = net.to(device)
+
+    # Fit temperature scaling strictly on validation slice
+    _vrep, val_logits, _, val_actuals = _eval_v6_cache(net, val_indices, labels_all, types_all, kin_all, bin_path, offsets, lengths, batch_size, device)
+    best_temp = _fit_temperature(val_logits, val_actuals)
+    net.temperature.fill_(best_temp)
+
+    report_full, _, _, _ = _eval_v6_cache(net, test_indices, labels_all, types_all, kin_all, bin_path, offsets, lengths, batch_size, device)
+    report_v5_sub, _, _, _ = _eval_v6_cache(net, v5_indices, labels_all, types_all, kin_all, bin_path, offsets, lengths, batch_size, device)
+    report_full["temperature"] = best_temp
+    report_full["val_best_acc"] = best_val_acc
+    report_full["v5_subset_metrics"] = report_v5_sub
+    report_full["losses"] = losses
+    report_full["val_accs"] = val_accs
+    report_full["cutoff"] = float(cutoff)
+    print(
+        f"--> V6 Cutoff {int(round(cutoff*100))}% (T={best_temp:.2f}): "
+        f"Full-1547 Acc={report_full['accuracy']:.1%} (Prec={report_full['precision_make']:.1%}, Rec={report_full['recall_make']:.1%}, F1={report_full['f1_make']:.1%}, Brier={report_full['brier_score']:.4f}) | "
+        f"V5-514 Acc={report_v5_sub['accuracy']:.1%}",
+        flush=True,
+    )
+
+    final_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+    ckpt_path = Path(model_path) if model_path is not None else (ROOT / "models" / f"model_v6_cut{int(round(cutoff * 100))}.pt")
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "arch": "ShotVideoNetV6",
+            "state_dict": final_state,
+            "cutoff": float(cutoff),
+            "frames": V6_FRAMES,
+            "size": CLIP_SIZE,
+            "rim_frames": V6_RIM_FRAMES,
+            "rim_size": V6_RIM_SIZE,
+            "kin_dim": V6_KIN_DIM,
+            "temperature": float(best_temp),
+            "threshold": 0.5,
+            "metrics": report_full,
+            "losses": losses,
+        },
+        ckpt_path,
+    )
+    report_full["model_path"] = str(ckpt_path)
+    if clean_cache_after and cache_path.is_dir():
+        shutil.rmtree(cache_path)
+    return report_full
+
+
+def evaluate_v6(model_path=None, cutoff=0.80, batch_size=16, seed=0, cache_dir=None, kinematics_path=None):
+    """Evaluate ShotVideoNetV6 on the held-out 1,547-clip full split and 514-clip V5 subset."""
+    device = training_device()
+    net, params = load_shot_model(model_path=model_path)
+    net = net.to(device)
+    train_rows, test_rows, test_v5_subset = _split_rows_v6(seed=seed)
+    rng = np.random.default_rng(seed + 106)
+    tr_perm = rng.permutation(len(train_rows))
+    val_count = int(0.10 * len(train_rows))
+    val_sub = [train_rows[int(i)] for i in tr_perm[:val_count]]
+    fit_sub = [train_rows[int(i)] for i in tr_perm[val_count:]]
+    all_rows = fit_sub + val_sub + test_rows
+    cache_path, kin_all = build_v6_cache(
+        all_rows,
+        cutoff=cutoff,
+        cache_dir=cache_dir,
+        kin_out_path=kinematics_path,
+    )
+    bin_path = cache_path / "clips.bin"
+    idx_d = np.load(cache_path / "index.npz", allow_pickle=False)
+    offsets = idx_d["offsets"]
+    lengths = idx_d["lengths"]
+    labels_all = [float(y) for _, y in all_rows]
+    types_all = [_shot_type(p) for p, _ in all_rows]
+    n_fit = len(fit_sub)
+    n_val = len(val_sub)
+    test_indices = np.arange(n_fit + n_val, len(all_rows))
+    v5_set = {str(p) for p, _ in test_v5_subset}
+    v5_indices = np.array([int(i) for i in test_indices if str(all_rows[int(i)][0]) in v5_set], dtype=int)
+    threshold = float(params.get("threshold", 0.5))
+    rep_full, _, _, _ = _eval_v6_cache(net, test_indices, labels_all, types_all, kin_all, bin_path, offsets, lengths, batch_size, device, threshold=threshold)
+    rep_v5, _, _, _ = _eval_v6_cache(net, v5_indices, labels_all, types_all, kin_all, bin_path, offsets, lengths, batch_size, device, threshold=threshold)
+    rep_full["v5_subset_metrics"] = rep_v5
+    rep_full["cutoff"] = float(cutoff)
+    return rep_full
+
+
 def locate_rim(frame):
     """Lock onto an orange ring in the upper part of the frame."""
     return RimTracker().update(frame)
@@ -1875,8 +2827,162 @@ def _resolve_weights(weights):
     return weights
 
 
+def _safe_logit(p):
+    p = float(np.clip(p, 1e-4, 1.0 - 1e-4))
+    return float(np.log(p / (1.0 - p)))
+
+
+def _sigmoid(z):
+    return float(1.0 / (1.0 + np.exp(-np.clip(z, -20.0, 20.0))))
+
+
+def compute_form_modifier(pose_kin):
+    """Return bounded log-odds shooting-form modifier in [-0.30, +0.30] from pose angles."""
+    if not isinstance(pose_kin, dict):
+        return 0.0
+    delta = 0.0
+    knee = pose_kin.get("knee_angle")
+    if knee is not None:
+        if 100.0 <= knee <= 152.0:
+            delta += 0.08
+        elif knee > 172.0:
+            delta -= 0.05
+    elbow = pose_kin.get("elbow_angle")
+    if elbow is not None:
+        if 80.0 <= elbow <= 160.0:
+            delta += 0.06
+    if pose_kin.get("wrist_above_head"):
+        delta += 0.08
+    elif pose_kin.get("wrist_above_shoulder"):
+        delta += 0.04
+    lean = pose_kin.get("torso_lean_deg")
+    if lean is not None:
+        if lean <= 16.0:
+            delta += 0.06
+        elif lean >= 32.0:
+            delta -= 0.10
+    return float(np.clip(delta, -0.30, 0.30))
+
+
+def compute_physics_make_prob(points, rim, shot_info):
+    """Compute entry-angle-aware parabolic physics make probability and confidence weight."""
+    if shot_info is None or rim is None or len(points) < MIN_POINTS:
+        return None, 0.0, 0.0
+    radius = max(1.0, float(rim["radius"]))
+    xs, ys = zip(*points)
+    dx = (np.asarray(xs, dtype=float) - float(rim["cx"])) / radius
+    dy = (np.asarray(ys, dtype=float) - float(rim["cy"])) / radius
+
+    # Exclude post-net vertical drop points from incoming free-flight parabola fit
+    flight_end = len(dx)
+    seen_high = False
+    for i in range(len(dy)):
+        if dy[i] <= 0.6 and abs(dx[i]) <= 2.2:
+            seen_high = True
+        elif seen_high and dy[i] > 1.25:
+            if i >= MIN_POINTS:
+                flight_end = i
+            break
+
+    use_shot = shot_info
+    dx_f, dy_f = dx, dy
+    if flight_end < len(dx):
+        sub_shot = trajectory_features(xs[:flight_end], ys[:flight_end], rim)
+        if sub_shot is not None:
+            use_shot = sub_shot
+            dx_f = dx[:flight_end]
+            dy_f = dy[:flight_end]
+
+    coef = use_shot["coef"]
+    inliers = use_shot["inliers"]
+    inlier_frac = float(np.mean(inliers))
+    if inlier_frac < 0.45:
+        return None, 0.0, 0.0
+
+    y_hat = np.polyval(coef, dx_f[inliers])
+    ss_res = float(np.sum((dy_f[inliers] - y_hat) ** 2))
+    ss_tot = float(np.sum((dy_f[inliers] - np.mean(dy_f[inliers])) ** 2))
+    r2 = float(np.clip(1.0 - ss_res / max(ss_tot, 1e-5), 0.0, 1.0))
+
+    offset = float(use_shot["offset"])
+    a, b, _c = (float(v) for v in coef)
+    slope = 2.0 * a * offset + b
+    entry_rad = float(np.arctan(abs(slope)))
+    sin_entry = float(np.sin(entry_rad))
+    # Effective horizontal hoop opening grows with steeper entry arc
+    eff_radius = 0.85 * sin_entry + 0.16
+    clearance = eff_radius - abs(offset)
+    logit_phys = 3.4 * clearance + 0.45 * (sin_entry - 0.65)
+
+    # Cap pure-extrapolation confidence while the ball is still far from the rim
+    min_abs_dx = float(np.min(np.abs(dx)))
+    prox_conf = float(np.clip(1.75 / max(min_abs_dx, 1.0), 0.28, 1.0))
+    conf = float(np.clip(inlier_frac * (0.35 + 0.65 * r2) * min(1.0, len(dx_f) / 9.0) * prox_conf, 0.0, 1.0))
+
+    # Rim-zone / net-exit crossing observation (includes ball emerging below net up to 4.5*r)
+    min_dy = float(np.min(dy))
+    if min_dy <= 1.25 and min_abs_dx <= 2.4 and len(dy) >= 6:
+        for i in range(1, len(dy)):
+            if 0.15 <= dy[i] <= 4.5 and dy[i - 1] < dy[i] and abs(dx[i]) <= 2.6:
+                if abs(dx[i]) <= 0.90:
+                    logit_phys += 1.65
+                    conf = max(conf, 0.82)
+                elif abs(dx[i]) >= 1.22:
+                    logit_phys -= 1.45
+                    conf = max(conf, 0.78)
+                break
+
+    return _sigmoid(logit_phys), float(logit_phys), conf
+
+
+def predict_live_accuracy(
+    video_logit=None,
+    points=(),
+    rim=None,
+    shot_info=None,
+    pose_kin=None,
+    court_prob=None,
+):
+    """Calibrated log-odds fusion of court spatial prior, shooter form, physics, and video."""
+    base_prior = float(court_prob) if court_prob is not None else 0.36
+    form_delta = compute_form_modifier(pose_kin)
+    pre_shot_logit = _safe_logit(base_prior) + form_delta
+    pre_shot_prob = _sigmoid(pre_shot_logit)
+
+    p_phys, phys_logit, phys_conf = compute_physics_make_prob(points, rim, shot_info)
+    if video_logit is None and p_phys is None:
+        return None, pre_shot_prob, {
+            "court_prob": court_prob,
+            "pre_shot_prob": pre_shot_prob,
+            "phys_prob": None,
+            "video_prob": None,
+        }
+
+    w_prior = 0.16
+    total_w = w_prior
+    total_z = w_prior * pre_shot_logit
+    if p_phys is not None and phys_conf > 0.10:
+        w_phys = 1.35 * phys_conf
+        total_z += w_phys * phys_logit
+        total_w += w_phys
+    if video_logit is not None:
+        w_vid = 1.20
+        total_z += w_vid * float(video_logit)
+        total_w += w_vid
+
+    # Normalize gently toward calibrated log-odds scale while retaining confidence sharpness
+    scale = min(1.35, total_w / 1.15)
+    fused_prob = _sigmoid((total_z / max(total_w, 1e-6)) * scale)
+    return fused_prob, pre_shot_prob, {
+        "court_prob": court_prob,
+        "pre_shot_prob": pre_shot_prob,
+        "phys_prob": p_phys,
+        "video_prob": _sigmoid(video_logit) if video_logit is not None else None,
+    }
+
+
 def _blend_live_probability(video_prob, shot_info, inlier_min=0.55):
-    """Fuse neural video probability with geometric parabola arrival physics when locked."""
+    """Backward-compatible wrapper fusing neural video probability with parabola physics."""
     if shot_info is None:
         return video_prob
     offset = float(shot_info["offset"])
@@ -1931,12 +3037,14 @@ def _draw_hud(
     rim_locked,
     last_call=None,
     last_prob=None,
+    court_info=None,
+    pre_shot_prob=None,
 ):
-    """Draw a scaled, color-coded prediction % card and MAKE/MISS/DON'T KNOW scoreboard."""
+    """Draw scaled prediction % card (live shot or court-adjusted expected accuracy) & scoreboard."""
     height, width = frame.shape[:2]
     font = cv2.FONT_HERSHEY_SIMPLEX
-    ui_scale = max(0.85, min(2.6, min(width / 1280.0, height / 720.0)))
-    pad = max(12, int(14 * ui_scale))
+    ui_scale = max(0.58, min(2.6, width / 1280.0))
+    pad = max(10, int(14 * ui_scale))
 
     active_call = call if call is not None else last_call
     active_prob = probability if call is not None else last_prob
@@ -1944,10 +3052,17 @@ def _draw_hud(
         color = _STATUS_COLORS.get(active_call, (255, 255, 255))
         caption = "LIVE PREDICTION" if call is not None else "REGISTERED SHOT"
         headline = f"{active_call}  {active_prob:.0%}" if active_prob is not None else active_call
+        bar_prob = active_prob
+    elif pre_shot_prob is not None:
+        color = _STATUS_COLORS.get(pose, (210, 215, 220))
+        caption = "EXPECTED ACCURACY (COURT + FORM)"
+        headline = f"{pose.upper()}   {pre_shot_prob:.1%}"
+        bar_prob = pre_shot_prob
     else:
         color = _STATUS_COLORS.get(pose, (210, 215, 220))
         caption = "SHOT PREDICTION"
         headline = f"{pose.upper()}   --%"
+        bar_prob = None
 
     limb_parts = []
     if pose_kin is not None:
@@ -1958,16 +3073,21 @@ def _draw_hud(
         if kn is not None:
             limb_parts.append(f"K:{kn:.0f}")
     rim_tag = "RIM LOCKED" if rim_locked else "NO RIM"
+    zone_tag = ""
+    if court_info and court_info.get("zone"):
+        hp = court_info.get("heatmap_prob")
+        zone_tag = f"  |  {court_info['zone']}" + (f" ({hp:.0%})" if hp is not None else "")
     meta = f"{pose.upper()}  |  {rim_tag}  |  {fps:.0f} FPS"
     if limb_parts:
         meta += "  |  " + " ".join(limb_parts)
+    if zone_tag:
+        meta += zone_tag
 
-    # Top-left translucent prediction card
     margin = max(12, int(16 * ui_scale))
     card_h = max(84, int(106 * ui_scale))
-    head_size = cv2.getTextSize(headline, font, 0.92 * ui_scale, max(2, int(round(2.2 * ui_scale))))[0][0]
-    meta_size = cv2.getTextSize(meta, font, 0.46 * ui_scale, max(1, int(round(1.1 * ui_scale))))[0][0]
-    left_w = min(int(width * 0.44), max(int(360 * ui_scale), max(head_size, meta_size) + pad * 2 + 12))
+    head_size = cv2.getTextSize(headline, font, 0.90 * ui_scale, max(2, int(round(2.2 * ui_scale))))[0][0]
+    meta_size = cv2.getTextSize(meta, font, 0.44 * ui_scale, max(1, int(round(1.0 * ui_scale))))[0][0]
+    left_w = min(int(width * 0.54), max(int(360 * ui_scale), max(head_size, meta_size) + pad * 2 + 12))
     lx1, ly1 = margin, margin
     lx2, ly2 = lx1 + left_w, ly1 + card_h
     left_roi = frame[ly1:ly2, lx1:lx2]
@@ -1991,7 +3111,7 @@ def _draw_hud(
         headline,
         (lx1 + pad, ly1 + int(54 * ui_scale)),
         font,
-        0.92 * ui_scale,
+        0.90 * ui_scale,
         color,
         max(2, int(round(2.2 * ui_scale))),
         cv2.LINE_AA,
@@ -2002,8 +3122,8 @@ def _draw_hud(
     bar_w = max(80, left_w - pad * 2)
     bar_t = max(6, int(8 * ui_scale))
     cv2.rectangle(frame, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_t), (48, 54, 64), -1)
-    if active_prob is not None:
-        fill_w = max(4, int(bar_w * np.clip(active_prob, 0.0, 1.0)))
+    if bar_prob is not None:
+        fill_w = max(4, int(bar_w * np.clip(bar_prob, 0.0, 1.0)))
         cv2.rectangle(frame, (bar_x, bar_y), (bar_x + fill_w, bar_y + bar_t), color, -1)
 
     cv2.putText(
@@ -2011,13 +3131,12 @@ def _draw_hud(
         meta,
         (lx1 + pad, ly2 - int(11 * ui_scale)),
         font,
-        0.46 * ui_scale,
+        0.44 * ui_scale,
         (205, 214, 226),
-        max(1, int(round(1.1 * ui_scale))),
+        max(1, int(round(1.0 * ui_scale))),
         cv2.LINE_AA,
     )
 
-    # Top-right persistent color-coded MAKE / MISS / DON'T KNOW scoreboard
     score_items = (
         ("MAKE", makes, _STATUS_COLORS["MAKE"], int(102 * ui_scale)),
         ("MISS", misses, _STATUS_COLORS["MISS"], int(102 * ui_scale)),
@@ -2073,13 +3192,23 @@ def run_live(
     target_fps=60,
     model_path=None,
     uncertain_margin=0.08,
+    show_court_map=True,
+    show_court_lines=True,
+    court_stride=3,
+    show_window=True,
+    out_video=None,
 ):
-    """Track ball, stick-figure limbs, and rim with YOLO26 + ShotVideoNet.
+    """Track ball, stick-figure limbs, YOLO26n rim, and court homography in real time.
 
-    Registers each shot as MAKE, MISS, or DON'T KNOW with a live prediction %
-    and persistent scoreboard. Press q to stop.
+    Fuses court position (filtered minimaxir jump-shot heatmap), shooting form,
+    ball trajectory physics, and calibrated ShotVideoNetV6 to predict accuracy %
+    and register MAKE / MISS / DON'T KNOW. Press q to stop.
     """
     from ultralytics import YOLO
+    try:
+        import court_homography as ch
+    except ImportError:
+        ch = None
 
     infer_device = training_device()
     try:
@@ -2094,12 +3223,14 @@ def run_live(
     if not capture.isOpened():
         raise RuntimeError(f"Could not open camera {camera}.")
     capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    if width:
-        capture.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
-    if height:
-        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
-    if target_fps:
-        capture.set(cv2.CAP_PROP_FPS, int(target_fps))
+    is_file_source = isinstance(camera, (str, Path))
+    if not is_file_source:
+        if width:
+            capture.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
+        if height:
+            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+        if target_fps:
+            capture.set(cv2.CAP_PROP_FPS, int(target_fps))
 
     warmup_w = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)) or int(width or 640)
     warmup_h = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)) or int(height or 480)
@@ -2121,7 +3252,12 @@ def run_live(
             verbose=False,
         )
     if net is not None:
-        dummy_kin = np.zeros(KINEMATIC_DIM, dtype=np.float32) if isinstance(net, ShotVideoNetV5) else None
+        if isinstance(net, ShotVideoNetV6):
+            dummy_kin = np.zeros(V6_KIN_DIM, dtype=np.float32)
+        elif isinstance(net, ShotVideoNetV5):
+            dummy_kin = np.zeros(KINEMATIC_DIM, dtype=np.float32)
+        else:
+            dummy_kin = None
         predict_clip(
             [np.zeros((CLIP_SIZE, CLIP_SIZE, 3), dtype=np.uint8)],
             net,
@@ -2132,10 +3268,14 @@ def run_live(
 
     ball_tracker = BallTracker()
     pose_tracker = PoseTracker()
-    rim_tracker = RimTracker()
+    rim_tracker = RimTracker(use_yolo=True, yolo_stride=10)
+    court_tracker = ch.CourtHomographyTracker() if (ch is not None and show_court_map) else None
+    src_fps = float(capture.get(cv2.CAP_PROP_FPS) or (target_fps or 30.0))
+    cooldown_frames = max(36, int(round(1.6 * src_fps))) if is_file_source and src_fps > 1.0 else 0
+    cooldown_until_frame = -1
     points = deque(maxlen=40)
-    shot_frames = deque(maxlen=24)
-    shot_poses = deque(maxlen=24)
+    shot_raw_frames = deque(maxlen=28)
+    shot_poses = deque(maxlen=28)
     shot_frame_count = 0
     frame_index = 0
     missed = 0
@@ -2145,10 +3285,12 @@ def run_live(
     unsure = 0
     shot_scored = False
     in_shot = False
+    cooldown_until = 0.0
     pose = "waiting"
     parts = None
     poses = []
     live_probability = None
+    cached_video_logit = None
     last_call = None
     last_prob = None
     last_call_until = 0.0
@@ -2156,23 +3298,43 @@ def run_live(
     prev_tick = started
     fps = 0.0
     threshold = float(params.get("threshold", 0.5)) if params is not None else 0.5
-    window = "Free throw"
+    window = "Basketball Trajectory Predictor"
+    writer = None
 
-    def score_active_shot(now_tick, shot_info, rim_now, frame_shape):
-        nonlocal makes, misses, unsure, shot_scored, live_probability, last_call, last_prob, last_call_until
+    def _compute_net_logit(raw_frames, pts, pose_hist, rim_now, frame_shape, s_box):
+        if net is None or len(raw_frames) < 4:
+            return None
+        if isinstance(net, ShotVideoNetV6):
+            kin_vec, _ = summarize_v6_kinematics(raw_frames, pts, pose_hist, rim_now, frame_shape, shooter_box=s_box)
+        elif isinstance(net, ShotVideoNetV5):
+            kin_vec, _ = summarize_shot_kinematics(pts, pose_hist, rim_now, frame_shape, max(len(raw_frames), 1))
+        else:
+            kin_vec = None
+        _vp, _vf, v_logit = predict_clip(raw_frames, net, params, infer_device, kinematics=kin_vec, rim=rim_now, return_logit=True)
+        return v_logit
+
+    def score_active_shot(now_tick, shot_info, rim_now, frame_shape, court_prob_now, pose_kin_now):
+        nonlocal makes, misses, unsure, shot_scored, live_probability, last_call, last_prob, last_call_until, cooldown_until, cached_video_logit
         if shot_scored:
             return None
         shot_scored = True
-        if net is not None and len(shot_frames) >= 4:
-            kin_vec, _ = summarize_shot_kinematics(
+        if net is not None and len(shot_raw_frames) >= 4:
+            cached_video_logit = _compute_net_logit(
+                list(shot_raw_frames),
                 list(points),
                 list(shot_poses),
                 rim_now,
                 frame_shape,
-                max(len(shot_frames), 1),
+                pose_tracker.shooter_box,
             )
-            vid_prob, _ = predict_clip(list(shot_frames), net, params, infer_device, kinematics=kin_vec)
-            live_probability = _blend_live_probability(vid_prob, shot_info)
+        live_probability, _pre, _bd = predict_live_accuracy(
+            video_logit=cached_video_logit,
+            points=list(points),
+            rim=rim_now,
+            shot_info=shot_info,
+            pose_kin=pose_kin_now,
+            court_prob=court_prob_now,
+        )
         outcome, prob = _classify_shot(live_probability, threshold=threshold, margin=uncertain_margin, shot_info=shot_info)
         if outcome == "MAKE":
             makes += 1
@@ -2183,12 +3345,16 @@ def run_live(
         last_call = outcome
         last_prob = prob
         last_call_until = now_tick + 2.5
+        cooldown_until = now_tick + 1.4
+        if cooldown_frames > 0:
+            nonlocal cooldown_until_frame
+            cooldown_until_frame = frame_index + cooldown_frames
         return outcome
 
     def reset_shot_state(clear_streak=False):
-        nonlocal shot_frame_count, shot_scored, in_shot, live_probability, upward_streak
+        nonlocal shot_frame_count, shot_scored, in_shot, live_probability, upward_streak, cached_video_logit
         points.clear()
-        shot_frames.clear()
+        shot_raw_frames.clear()
         shot_poses.clear()
         shot_frame_count = 0
         if clear_streak:
@@ -2196,22 +3362,32 @@ def run_live(
         shot_scored = False
         in_shot = False
         live_probability = None
+        cached_video_logit = None
 
     last_shot_info = None
     last_rim = None
     last_shape = None
+    last_court_prob = None
+    last_pose_kin = None
 
     try:
         while True:
-            ok, frame = capture.read()
+            ok, raw = capture.read()
             if not ok:
                 if in_shot and not shot_scored and len(points) >= 5 and last_shape is not None:
                     now_eof = cv2.getTickCount() / cv2.getTickFrequency()
-                    score_active_shot(now_eof, last_shot_info, last_rim, last_shape)
+                    score_active_shot(now_eof, last_shot_info, last_rim, last_shape, last_court_prob, last_pose_kin)
                 break
             now = cv2.getTickCount() / cv2.getTickFrequency()
             if seconds is not None and now - started >= seconds:
                 break
+            # Normalize large 4K inputs cleanly to ~720p while keeping native webcam size
+            if max(raw.shape[0], raw.shape[1]) > 1440:
+                sc = 1280.0 / max(raw.shape[0], raw.shape[1])
+                frame = cv2.resize(raw, (int(round(raw.shape[1] * sc)), int(round(raw.shape[0] * sc))))
+            else:
+                frame = raw
+
             dt = now - prev_tick
             prev_tick = now
             if frame_index > 0 and dt > 0:
@@ -2242,23 +3418,64 @@ def run_live(
             pose_kin = pose_tracker.update(poses, ball_center=center, det_people=det_people)
             rim = rim_tracker.update(frame, ball_center=center, poses=poses, det_people=det_people)
 
+            court_info = None
+            if court_tracker is not None and (frame_index < 3 or frame_index % max(1, court_stride) == 0 or not court_tracker.locked):
+                shooter_pose = None
+                if poses and pose_tracker.shooter_box is not None:
+                    for p in poses:
+                        if p["box"] == pose_tracker.shooter_box:
+                            shooter_pose = p
+                            break
+                court_info = court_tracker.update(
+                    frame,
+                    rim=rim,
+                    poses=poses,
+                    shooter_box=pose_tracker.shooter_box,
+                    shooter_pose=shooter_pose,
+                    det_people=det_people,
+                    freeze_shooter=in_shot,
+                )
+            elif court_tracker is not None and court_tracker.shooter_court is not None:
+                c_xy = court_tracker.shooter_court
+                z_lbl, d_ft = ch.court_zone_label(c_xy[0], c_xy[1])
+                court_info = {
+                    "locked": court_tracker.locked,
+                    "court_xy": c_xy,
+                    "zone": z_lbl,
+                    "dist_ft": d_ft,
+                    "heatmap_prob": court_tracker.heatmap.query(c_xy[0], c_xy[1]),
+                }
+            court_prob = court_info.get("heatmap_prob") if isinstance(court_info, dict) else None
+
             shooting, pose_info = pose_tracker.is_shooting(center)
             if shooting is None:
                 shooter = pose_tracker.shooter_box or _shooter_box(det_people, center)
                 shooting, parts = about_to_shoot(frame, shooter, center)
             else:
                 parts = None
+            active_kin = pose_info if isinstance(pose_info, dict) else pose_kin
 
             shot = None
             if rim is not None and len(points) >= MIN_POINTS:
                 xs, ys = zip(*points)
                 shot = trajectory_features(xs, ys, rim)
 
+            in_cooldown = (frame_index < cooldown_until_frame) if cooldown_frames > 0 else (now < cooldown_until)
             if center is None:
                 missed += 1
-                if in_shot and not shot_scored and missed >= 6 and len(points) >= 5:
-                    score_active_shot(now, shot, rim, frame.shape)
-                if missed > 12:
+                near_rim_now = (
+                    rim is not None
+                    and len(points) >= 5
+                    and abs(points[-1][0] - rim["cx"]) <= 3.5 * rim["radius"]
+                    and points[-1][1] <= rim["cy"] + 1.5 * rim["radius"]
+                )
+                wait_limit = (max(16, int(round(0.45 * src_fps))) if is_file_source else 14) if near_rim_now else 7
+                reset_limit = wait_limit + 6
+                if in_shot and not shot_scored and missed >= wait_limit and len(points) >= 6:
+                    min_y_eof = min(p[1] for p in points)
+                    if (points[0][1] - min_y_eof > max(12.0, 0.02 * frame.shape[0])) or (rim is not None and min_y_eof <= rim["cy"] + 3.6 * rim["radius"]):
+                        score_active_shot(now, shot, rim, frame.shape, court_prob, active_kin)
+                if missed > reset_limit:
                     reset_shot_state(clear_streak=True)
                     shot = None
                     pose = "waiting"
@@ -2268,13 +3485,27 @@ def run_live(
                 else:
                     upward_streak = 0
                 upper_y = (pose_info["shoulder_y"] + 0.08 * pose_info["body_h"]) if isinstance(pose_info, dict) else (0.50 * frame.shape[0])
-                airborne_shot = upward_streak >= 2 and center[1] < upper_y
-                if shooting or airborne_shot or in_shot:
+                sbox = pose_tracker.shooter_box
+                near_shooter = True
+                if sbox is not None:
+                    scx = 0.5 * (sbox[0] + sbox[2])
+                    scy = sbox[1] + 0.30 * (sbox[3] - sbox[1])
+                    body_h = max(40.0, sbox[3] - sbox[1])
+                    near_shooter = float(np.hypot(center[0] - scx, center[1] - scy)) <= 1.45 * body_h
+                near_rim_flight = rim is not None and float(np.hypot(center[0] - rim["cx"], center[1] - rim["cy"])) <= max(140.0, 3.2 * rim["radius"])
+                airborne_shot = (
+                    (not in_cooldown)
+                    and upward_streak >= 2
+                    and center[1] < upper_y
+                    and (near_shooter or near_rim_flight)
+                )
+                can_start = (not in_cooldown) and (shooting or airborne_shot)
+                if can_start or in_shot:
                     missed = 0
                     in_shot = True
                     pose = "shooting"
                     points.append(center)
-                    shot_frames.append(cv2.resize(frame, (CLIP_SIZE, CLIP_SIZE)))
+                    shot_raw_frames.append(frame.copy())
                     shot_poses.append(pose_kin)
                     shot_frame_count += 1
                     if rim is not None and len(points) >= MIN_POINTS:
@@ -2282,8 +3513,10 @@ def run_live(
                         shot = trajectory_features(xs, ys, rim)
                 else:
                     missed = 0
-                    if in_shot and not shot_scored and len(points) >= 5:
-                        score_active_shot(now, shot, rim, frame.shape)
+                    if in_shot and not shot_scored and len(points) >= 6:
+                        min_y_end = min(p[1] for p in points)
+                        if (points[0][1] - min_y_end > max(12.0, 0.02 * frame.shape[0])) or (rim is not None and min_y_end <= rim["cy"] + 3.6 * rim["radius"]):
+                            score_active_shot(now, shot, rim, frame.shape, court_prob, active_kin)
                     reset_shot_state()
                     shot = None
                     pose = "dribbling" if (pose_tracker.shooter_box is not None or det_people) else "waiting"
@@ -2291,17 +3524,29 @@ def run_live(
             last_shot_info = shot
             last_rim = rim
             last_shape = frame.shape
+            last_court_prob = court_prob
+            last_pose_kin = active_kin
 
             if net is not None and in_shot and shot_frame_count >= 4 and shot_frame_count % 4 == 0:
-                kin_vec, _ = summarize_shot_kinematics(
+                cached_video_logit = _compute_net_logit(
+                    list(shot_raw_frames),
                     list(points),
                     list(shot_poses),
                     rim,
                     frame.shape,
-                    max(len(shot_frames), 1),
+                    pose_tracker.shooter_box,
                 )
-                vid_prob, _ = predict_clip(list(shot_frames), net, params, infer_device, kinematics=kin_vec)
-                live_probability = _blend_live_probability(vid_prob, shot)
+
+            fused_prob, pre_shot_prob, _bd = predict_live_accuracy(
+                video_logit=cached_video_logit if in_shot else None,
+                points=list(points) if in_shot else (),
+                rim=rim,
+                shot_info=shot,
+                pose_kin=active_kin,
+                court_prob=court_prob,
+            )
+            if in_shot and fused_prob is not None:
+                live_probability = fused_prob
 
             call = None
             if in_shot and (live_probability is not None or shot is not None):
@@ -2312,26 +3557,39 @@ def run_live(
                     shot_info=shot,
                 )
 
+            if court_tracker is not None and show_court_lines and court_tracker.H_c2i is not None:
+                ch.draw_court_overlay(frame, court_tracker.H_c2i, color=(0, 210, 145), thickness=1)
             if shot is not None and points:
                 _draw_parabola(frame, shot["coef"], rim, points[-1][0])
 
             if in_shot and not shot_scored and len(points) >= 6:
                 min_y = min(p[1] for p in points)
-                reached_rim = rim is not None and min_y <= rim["cy"] + max(24.0, rim["radius"] * 1.2)
+                rose_enough = (points[0][1] - min_y) >= max(14.0, 0.022 * frame.shape[0])
+                reached_rim = (
+                    rim is not None
+                    and min_y <= rim["cy"] + max(24.0, rim["radius"] * 1.4)
+                    and min(abs(p[0] - rim["cx"]) for p in points) <= max(45.0, 2.2 * rim["radius"])
+                )
+                near_rim_horz = rim is not None and abs(points[-1][0] - rim["cx"]) <= max(45.0, 1.8 * rim["radius"])
+                descending = (points[-1][1] - points[-2][1]) > 0.5 or ball_tracker.vy > 0.6
                 crossed_rim = (
                     rim is not None
                     and reached_rim
+                    and near_rim_horz
                     and len(points) >= 8
-                    and points[-1][1] >= rim["cy"] - 0.3 * rim["radius"]
-                    and ball_tracker.vy > 0.8
+                    and points[-1][1] >= rim["cy"] + 0.65 * rim["radius"]
+                    and descending
                 )
                 fell_after_apex = (
-                    len(points) >= 8
-                    and (points[-1][1] - min_y) > max(24.0, 0.04 * frame.shape[0])
-                    and ball_tracker.vy > 1.2
+                    (rose_enough or (rim is not None and min_y <= rim["cy"] + 3.6 * rim["radius"]))
+                    and len(points) >= 12
+                    and (points[-2][1] - min_y) > max(20.0, 0.030 * frame.shape[0])
+                    and (points[-1][1] - min_y) > max(54.0, 0.085 * frame.shape[0])
+                    and (points[-1][1] - points[-2][1]) > 0.5
+                    and ball_tracker.vy > 1.6
                 )
                 if crossed_rim or fell_after_apex:
-                    call = score_active_shot(now, shot, rim, frame.shape)
+                    call = score_active_shot(now, shot, rim, frame.shape, court_prob, active_kin)
 
             if rim is not None:
                 center_px = (int(rim["cx"]), int(rim["cy"]))
@@ -2360,19 +3618,51 @@ def run_live(
                 misses=misses,
                 unsure=unsure,
                 fps=fps,
-                pose_kin=pose_info if isinstance(pose_info, dict) else pose_kin,
+                pose_kin=active_kin,
                 rim_locked=rim is not None,
                 last_call=show_last_call,
                 last_prob=show_last_prob,
+                court_info=court_info,
+                pre_shot_prob=pre_shot_prob,
             )
-            cv2.imshow(window, frame)
-            if cv2.waitKey(1) & 0xFF == ord("q"):
-                break
+
+            display_frame = frame
+            if court_tracker is not None:
+                map_h = min(frame.shape[0], 560)
+                map_w = max(270, int(round(map_h * ch.COURT_WIDTH_FT / ch.HALF_COURT_LEN_FT)))
+                minimap = court_tracker.render_minimap(width_px=map_w, height_px=map_h, pos_info=court_info)
+                if map_h < frame.shape[0]:
+                    sidebar = np.full((frame.shape[0], map_w, 3), (16, 20, 26), dtype=np.uint8)
+                    y_off = (frame.shape[0] - map_h) // 2
+                    sidebar[y_off:y_off + map_h] = minimap
+                    minimap = sidebar
+                display_frame = np.hstack([frame, minimap])
+
+            if out_video is not None:
+                if writer is None:
+                    out_p = Path(out_video)
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    fps_out = capture.get(cv2.CAP_PROP_FPS) or 30.0
+                    writer = cv2.VideoWriter(
+                        str(out_p),
+                        cv2.VideoWriter_fourcc(*"mp4v"),
+                        min(30.0, float(fps_out)),
+                        (display_frame.shape[1], display_frame.shape[0]),
+                    )
+                writer.write(display_frame)
+
+            if show_window:
+                cv2.imshow(window, display_frame)
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    break
             frame_index += 1
     finally:
         capture.release()
-        cv2.destroyAllWindows()
-    return {"makes": makes, "misses": misses, "unsure": unsure}
+        if writer is not None:
+            writer.release()
+        if show_window:
+            cv2.destroyAllWindows()
+    return {"makes": makes, "misses": misses, "unsure": unsure, "frames": frame_index, "fps": round(fps, 1)}
 
 
 if __name__ == "__main__":
