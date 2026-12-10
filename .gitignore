@@ -1,12 +1,8 @@
 data/raw/
 data/processed/free_throw_yolo/video_transformer_cache/
 data/processed/free_throw_yolo/upscaled_*/
-
-*.csv
-*.mp4
-*.gif
-*.jpg
 data/
-models/shot_params.npz
-models/model.pt
-yolo8s.pt
+
+yolo26n-pose.pt
+yolo26s.pt
+models/
