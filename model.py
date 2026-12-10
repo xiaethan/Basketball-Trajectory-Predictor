@@ -1120,22 +1120,27 @@ class BallTracker:
             return None
         return (self.center[0] + self.vx, self.center[1] + self.vy + 0.55)
 
-    def update(self, frame, det_result, poses=None, det_people=None, conf_min=0.18, strict_conf=0.22):
+    def _on_miss(self):
+        self.missed += 1
+        if self.center is not None and self.missed <= 5:
+            self.center = (self.center[0] + self.vx, self.center[1] + self.vy + 0.55)
+        elif self.missed > 10:
+            self.reset()
+        return None
+
+    def update(self, frame, det_result, poses=None, det_people=None, conf_min=0.16, strict_conf=0.20):
         self.head_rejected = 0
         if det_result is None or det_result.boxes is None or len(det_result.boxes) == 0:
-            self.missed += 1
-            return None
+            return self._on_miss()
         names = det_result.names
         ball_ids = [index for index, name in names.items() if name == "sports ball"]
         if not ball_ids:
-            self.missed += 1
-            return None
+            return self._on_miss()
 
         boxes = det_result.boxes
         keep = boxes.cls.cpu().numpy().astype(int) == ball_ids[0]
         if not np.any(keep):
-            self.missed += 1
-            return None
+            return self._on_miss()
 
         xyxy = boxes.xyxy.cpu().numpy()[keep]
         confs = boxes.conf.cpu().numpy()[keep] if boxes.conf is not None else np.ones(len(xyxy), dtype=float)
@@ -1179,11 +1184,11 @@ class BallTracker:
 
             in_head = False
             for hx, hy, hr in head_zones:
-                if np.hypot(cx - hx, cy - hy) < 1.35 * hr:
-                    continuing = pred is not None and np.hypot(cx - pred[0], cy - pred[1]) < 0.85 * hr and speed > 4.0 * scale
-                    wrist_hold = any(np.hypot(cx - wx, cy - wy) < 1.25 * hr for wx, wy in wrists)
-                    high_conf_ball = float(conf) >= 0.58 and orange >= 0.16
-                    if not (high_conf_ball or (continuing and orange >= 0.14) or (wrist_hold and orange >= 0.20 and float(conf) >= 0.28)):
+                if np.hypot(cx - hx, cy - hy) < 0.98 * hr:
+                    continuing = pred is not None and np.hypot(cx - pred[0], cy - pred[1]) < 0.95 * hr and speed > 2.2 * scale
+                    wrist_hold = any(np.hypot(cx - wx, cy - wy) < 1.35 * hr for wx, wy in wrists)
+                    high_conf_ball = float(conf) >= 0.45 and (orange >= 0.06 or float(conf) >= 0.65)
+                    if not (high_conf_ball or (continuing and (orange >= 0.06 or float(conf) >= 0.30)) or (wrist_hold and orange >= 0.08 and float(conf) >= 0.24)):
                         in_head = True
                         break
             if in_head:
@@ -1196,7 +1201,7 @@ class BallTracker:
                     continue
                 score = float(conf) + 0.25 * orange - 0.002 * dist
             else:
-                if float(conf) < strict_conf and not (float(conf) >= conf_min and orange >= 0.18):
+                if float(conf) < strict_conf and not (float(conf) >= conf_min and (orange >= 0.08 or near_wrist)):
                     continue
                 score = float(conf) + 0.30 * orange + (0.15 if near_wrist else 0.0)
 
@@ -1205,12 +1210,7 @@ class BallTracker:
                 best_center = (cx, cy)
 
         if best_center is None:
-            self.missed += 1
-            if self.center is not None and self.missed <= 5:
-                self.center = (self.center[0] + self.vx, self.center[1] + self.vy + 0.55)
-            elif self.missed > 10:
-                self.reset()
-            return None
+            return self._on_miss()
 
         if self.center is not None and self.missed <= 5:
             dt_steps = max(1, self.missed + 1)
@@ -1247,14 +1247,19 @@ class PoseTracker:
         self.wrist_vy = 0.0
         self.missed = 0
 
-    def update(self, poses, ball_center=None, det_people=None):
+    def update(self, poses, ball_center=None, det_people=None, fresh=True):
+        if not fresh and self.shooter_box is not None and self.kps is not None:
+            return self.kinematics(ball_center)
         self.all_poses = poses or []
         if not self.all_poses:
             self.missed += 1
             if self.missed > 12:
                 self.reset()
-            if det_people and ball_center is not None:
-                self.shooter_box = _shooter_box(det_people, ball_center)
+            if det_people:
+                if ball_center is not None:
+                    self.shooter_box = _shooter_box(det_people, ball_center)
+                elif self.shooter_box is None:
+                    self.shooter_box = max(det_people, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
             return None
 
         def pose_score(pose):
@@ -1285,9 +1290,9 @@ class PoseTracker:
                 self.kps = new_kps.copy()
                 self.conf = new_conf.copy()
             else:
-                valid = new_conf >= 0.22
+                valid = new_conf >= 0.15
                 self.kps[valid] = self.alpha * new_kps[valid] + (1.0 - self.alpha) * self.kps[valid]
-                self.conf = np.where(valid, np.maximum(new_conf, 0.5 * self.conf), self.conf * 0.8)
+                self.conf = np.where(valid, np.maximum(new_conf, 0.5 * self.conf), self.conf * 0.65)
         self.missed = 0
         metrics = self.kinematics(ball_center)
         if metrics is not None and metrics["wrist_pt"] is not None:
@@ -1372,11 +1377,14 @@ class PoseTracker:
         for wr in (9, 10):
             if cf[wr] >= min_conf:
                 wx, wy = float(kps[wr, 0]), float(kps[wr, 1])
-                near_ball = np.hypot(wx - ball_center[0], wy - ball_center[1]) < 0.62 * body_h
-                raised = wy <= info["shoulder_y"] + 0.16 * body_h
+                near_ball = np.hypot(wx - ball_center[0], wy - ball_center[1]) < 0.80 * body_h
+                raised = wy <= info["shoulder_y"] + 0.22 * body_h
                 if near_ball and raised:
                     return True, info
         if info["wrist_above_shoulder"] and (info["elbow_angle"] or 0.0) >= 95.0 and ball_center[1] < info["shoulder_y"] + 0.2 * body_h:
+            return True, info
+        scx = 0.5 * (self.shooter_box[0] + self.shooter_box[2])
+        if ball_center[1] <= info["shoulder_y"] + 0.12 * body_h and abs(ball_center[0] - scx) <= 0.75 * body_h:
             return True, info
         return False, info
 
@@ -1494,11 +1502,8 @@ class RimTracker:
         height, width = frame.shape[:2]
         res = rim_det_result
         if res is None and self.use_yolo:
-            need_run = (
-                self.rim is None
-                or self.missed > 0
-                or (self.frame_idx % self.yolo_stride == 0)
-            )
+            search_stride = min(4, self.yolo_stride) if self.rim is None else (2 if self.missed > 0 else self.yolo_stride)
+            need_run = (self.frame_idx <= 1) or (self.frame_idx % search_stride == 0)
             if need_run:
                 rim_m = _get_rim_yolo(self.rim_weights)
                 if rim_m is not None:
@@ -1540,8 +1545,16 @@ class RimTracker:
         cand = self._yolo_candidate(frame, rim_det_result=rim_det_result, ball_center=ball_center, person_boxes=person_boxes)
 
         if cand is None:
-            # Structural HSV + net verification fallback (ROI-restricted when locked)
+            # Structural HSV + net verification fallback (ROI-restricted when locked, throttled when searching)
             use_roi = self.rim is not None and self.missed <= 12
+            if not use_roi and self.frame_idx > 2 and (self.frame_idx % 3 != 0):
+                self.missed += 1
+                if self.rim is not None and self.missed <= 18:
+                    self.rim["cx"] = float(np.clip(self.rim["cx"] + 0.5 * self.vx, 0.0, float(width)))
+                    self.rim["cy"] = float(np.clip(self.rim["cy"] + 0.5 * self.vy, 0.0, float(height)))
+                elif self.missed > 32:
+                    self.reset()
+                return self.rim
             if use_roi:
                 px = self.rim["cx"] + self.vx
                 py = self.rim["cy"] + self.vy
@@ -3186,7 +3199,7 @@ def run_live(
     pose_weights=YOLO26_POSE_WEIGHTS,
     imgsz=640,
     pose_imgsz=480,
-    pose_stride=2,
+    pose_stride=1,
     width=1280,
     height=720,
     target_fps=60,
@@ -3219,21 +3232,11 @@ def run_live(
     detector = YOLO(_resolve_weights(weights))
     pose_model = YOLO(_resolve_weights(pose_weights)) if pose_weights else None
     target_classes = [idx for idx, name in detector.names.items() if name in ("person", "sports ball")] or None
-    capture = cv2.VideoCapture(camera)
-    if not capture.isOpened():
-        raise RuntimeError(f"Could not open camera {camera}.")
-    capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     is_file_source = isinstance(camera, (str, Path))
-    if not is_file_source:
-        if width:
-            capture.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
-        if height:
-            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
-        if target_fps:
-            capture.set(cv2.CAP_PROP_FPS, int(target_fps))
 
-    warmup_w = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)) or int(width or 640)
-    warmup_h = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)) or int(height or 480)
+    # Warm up models before opening live camera so capture buffers don't stall during JIT/MPS setup
+    warmup_w = int(width or 640)
+    warmup_h = int(height or 480)
     dummy_frame = np.zeros((warmup_h, warmup_w, 3), dtype=np.uint8)
     detector.predict(
         dummy_frame,
@@ -3248,6 +3251,15 @@ def run_live(
             dummy_frame,
             conf=0.25,
             imgsz=pose_imgsz,
+            device=infer_device,
+            verbose=False,
+        )
+    rim_warmup = _get_rim_yolo(RIM_YOLO_WEIGHTS)
+    if rim_warmup is not None:
+        rim_warmup.predict(
+            dummy_frame,
+            conf=0.24,
+            imgsz=640,
             device=infer_device,
             verbose=False,
         )
@@ -3266,6 +3278,19 @@ def run_live(
             kinematics=dummy_kin,
         )
 
+    capture = cv2.VideoCapture(camera)
+    if not capture.isOpened():
+        raise RuntimeError(f"Could not open camera {camera}.")
+    capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    if not is_file_source:
+        if width:
+            capture.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
+        if height:
+            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+        if target_fps and int(target_fps) <= 30:
+            capture.set(cv2.CAP_PROP_FPS, int(target_fps))
+        capture.grab()
+
     ball_tracker = BallTracker()
     pose_tracker = PoseTracker()
     rim_tracker = RimTracker(use_yolo=True, yolo_stride=10)
@@ -3280,10 +3305,13 @@ def run_live(
     frame_index = 0
     missed = 0
     upward_streak = 0
+    below_waist_frames = 0
     makes = 0
     misses = 0
     unsure = 0
     shot_scored = False
+    shot_released = False
+    release_air_frames = 0
     in_shot = False
     cooldown_until = 0.0
     pose = "waiting"
@@ -3299,6 +3327,8 @@ def run_live(
     fps = 0.0
     threshold = float(params.get("threshold", 0.5)) if params is not None else 0.5
     window = "Basketball Trajectory Predictor"
+    if show_window:
+        cv2.namedWindow(window, cv2.WINDOW_NORMAL)
     writer = None
 
     def _compute_net_logit(raw_frames, pts, pose_hist, rim_now, frame_shape, s_box):
@@ -3314,8 +3344,8 @@ def run_live(
         return v_logit
 
     def score_active_shot(now_tick, shot_info, rim_now, frame_shape, court_prob_now, pose_kin_now):
-        nonlocal makes, misses, unsure, shot_scored, live_probability, last_call, last_prob, last_call_until, cooldown_until, cached_video_logit
-        if shot_scored:
+        nonlocal makes, misses, unsure, shot_scored, live_probability, last_call, last_prob, last_call_until, cooldown_until, cooldown_until_frame, cached_video_logit
+        if shot_scored or not shot_released:
             return None
         shot_scored = True
         if net is not None and len(shot_raw_frames) >= 4:
@@ -3347,19 +3377,21 @@ def run_live(
         last_call_until = now_tick + 2.5
         cooldown_until = now_tick + 1.4
         if cooldown_frames > 0:
-            nonlocal cooldown_until_frame
             cooldown_until_frame = frame_index + cooldown_frames
         return outcome
 
     def reset_shot_state(clear_streak=False):
-        nonlocal shot_frame_count, shot_scored, in_shot, live_probability, upward_streak, cached_video_logit
+        nonlocal shot_frame_count, shot_scored, shot_released, release_air_frames, in_shot, live_probability, upward_streak, below_waist_frames, cached_video_logit
         points.clear()
         shot_raw_frames.clear()
         shot_poses.clear()
         shot_frame_count = 0
+        below_waist_frames = 0
+        release_air_frames = 0
         if clear_streak:
             upward_streak = 0
         shot_scored = False
+        shot_released = False
         in_shot = False
         live_probability = None
         cached_video_logit = None
@@ -3374,7 +3406,7 @@ def run_live(
         while True:
             ok, raw = capture.read()
             if not ok:
-                if in_shot and not shot_scored and len(points) >= 5 and last_shape is not None:
+                if in_shot and shot_released and not shot_scored and len(points) >= 4 and last_shape is not None:
                     now_eof = cv2.getTickCount() / cv2.getTickFrequency()
                     score_active_shot(now_eof, last_shot_info, last_rim, last_shape, last_court_prob, last_pose_kin)
                 break
@@ -3404,6 +3436,7 @@ def run_live(
             )[0]
             det_people = _people(result)
 
+            poses_fresh = False
             if pose_model is not None and (frame_index < 4 or frame_index % max(1, pose_stride) == 0 or not poses):
                 pose_res = pose_model.predict(
                     frame,
@@ -3413,15 +3446,26 @@ def run_live(
                     verbose=False,
                 )[0]
                 poses = _extract_poses(pose_res)
+                poses_fresh = True
 
             center = ball_tracker.update(frame, result, poses=poses, det_people=det_people)
-            pose_kin = pose_tracker.update(poses, ball_center=center, det_people=det_people)
+            pose_kin = pose_tracker.update(poses, ball_center=center, det_people=det_people, fresh=poses_fresh)
             rim = rim_tracker.update(frame, ball_center=center, poses=poses, det_people=det_people)
 
             court_info = None
-            if court_tracker is not None and (frame_index < 3 or frame_index % max(1, court_stride) == 0 or not court_tracker.locked):
+            if court_tracker is not None:
+                if court_tracker.locked:
+                    allow_court_solve = (frame_index == 0) or (frame_index % max(1, court_stride) == 0)
+                else:
+                    allow_court_solve = (frame_index < 3) or (frame_index % 4 == 0)
                 shooter_pose = None
-                if poses and pose_tracker.shooter_box is not None:
+                if pose_tracker.shooter_box is not None and pose_tracker.kps is not None and pose_tracker.conf is not None:
+                    shooter_pose = {
+                        "box": pose_tracker.shooter_box,
+                        "kps": pose_tracker.kps,
+                        "conf": pose_tracker.conf,
+                    }
+                elif poses and pose_tracker.shooter_box is not None:
                     for p in poses:
                         if p["box"] == pose_tracker.shooter_box:
                             shooter_pose = p
@@ -3433,18 +3477,10 @@ def run_live(
                     shooter_box=pose_tracker.shooter_box,
                     shooter_pose=shooter_pose,
                     det_people=det_people,
-                    freeze_shooter=in_shot,
+                    recalibrate_every=18,
+                    freeze_shooter=False,
+                    allow_solve=allow_court_solve,
                 )
-            elif court_tracker is not None and court_tracker.shooter_court is not None:
-                c_xy = court_tracker.shooter_court
-                z_lbl, d_ft = ch.court_zone_label(c_xy[0], c_xy[1])
-                court_info = {
-                    "locked": court_tracker.locked,
-                    "court_xy": c_xy,
-                    "zone": z_lbl,
-                    "dist_ft": d_ft,
-                    "heatmap_prob": court_tracker.heatmap.query(c_xy[0], c_xy[1]),
-                }
             court_prob = court_info.get("heatmap_prob") if isinstance(court_info, dict) else None
 
             shooting, pose_info = pose_tracker.is_shooting(center)
@@ -3460,45 +3496,35 @@ def run_live(
                 xs, ys = zip(*points)
                 shot = trajectory_features(xs, ys, rim)
 
+            scale_h = max(0.5, frame.shape[0] / 720.0)
             in_cooldown = (frame_index < cooldown_until_frame) if cooldown_frames > 0 else (now < cooldown_until)
             if center is None:
                 missed += 1
+                if missed > 1:
+                    upward_streak = 0
                 near_rim_now = (
                     rim is not None
-                    and len(points) >= 5
+                    and len(points) >= 4
                     and abs(points[-1][0] - rim["cx"]) <= 3.5 * rim["radius"]
                     and points[-1][1] <= rim["cy"] + 1.5 * rim["radius"]
                 )
-                wait_limit = (max(16, int(round(0.45 * src_fps))) if is_file_source else 14) if near_rim_now else 7
-                reset_limit = wait_limit + 6
-                if in_shot and not shot_scored and missed >= wait_limit and len(points) >= 6:
+                wait_limit = (max(14, int(round(0.45 * src_fps))) if is_file_source else 10) if near_rim_now else (6 if is_file_source else 5)
+                reset_limit = wait_limit + 5
+                if in_shot and shot_released and not shot_scored and missed >= wait_limit and len(points) >= 4:
                     min_y_eof = min(p[1] for p in points)
-                    if (points[0][1] - min_y_eof > max(12.0, 0.02 * frame.shape[0])) or (rim is not None and min_y_eof <= rim["cy"] + 3.6 * rim["radius"]):
+                    if (points[0][1] - min_y_eof > max(10.0, 0.015 * frame.shape[0])) or (rim is not None and min_y_eof <= rim["cy"] + 3.6 * rim["radius"]) or len(points) >= 5:
                         score_active_shot(now, shot, rim, frame.shape, court_prob, active_kin)
                 if missed > reset_limit:
                     reset_shot_state(clear_streak=True)
                     shot = None
                     pose = "waiting"
             else:
-                if ball_tracker.vy < -2.2:
+                if ball_tracker.vy < -1.5 * scale_h:
                     upward_streak += 1
                 else:
                     upward_streak = 0
-                upper_y = (pose_info["shoulder_y"] + 0.08 * pose_info["body_h"]) if isinstance(pose_info, dict) else (0.50 * frame.shape[0])
-                sbox = pose_tracker.shooter_box
-                near_shooter = True
-                if sbox is not None:
-                    scx = 0.5 * (sbox[0] + sbox[2])
-                    scy = sbox[1] + 0.30 * (sbox[3] - sbox[1])
-                    body_h = max(40.0, sbox[3] - sbox[1])
-                    near_shooter = float(np.hypot(center[0] - scx, center[1] - scy)) <= 1.45 * body_h
-                near_rim_flight = rim is not None and float(np.hypot(center[0] - rim["cx"], center[1] - rim["cy"])) <= max(140.0, 3.2 * rim["radius"])
-                airborne_shot = (
-                    (not in_cooldown)
-                    and upward_streak >= 2
-                    and center[1] < upper_y
-                    and (near_shooter or near_rim_flight)
-                )
+                upper_y = (pose_info["shoulder_y"] + 0.10 * pose_info["body_h"]) if isinstance(pose_info, dict) else (0.52 * frame.shape[0])
+                airborne_shot = (not in_cooldown) and upward_streak >= 2 and center[1] < upper_y
                 can_start = (not in_cooldown) and (shooting or airborne_shot)
                 if can_start or in_shot:
                     missed = 0
@@ -3508,15 +3534,127 @@ def run_live(
                     shot_raw_frames.append(frame.copy())
                     shot_poses.append(pose_kin)
                     shot_frame_count += 1
-                    if rim is not None and len(points) >= MIN_POINTS:
+
+                    # Verify actual shot release (ball left hands above head/shoulder or entered hoop arc)
+                    min_y_cur = min(p[1] for p in points)
+                    sbox_gate = pose_tracker.shooter_box
+                    body_h_gate = (
+                        float(pose_info["body_h"])
+                        if isinstance(pose_info, dict)
+                        else (max(40.0, float(sbox_gate[3] - sbox_gate[1])) if sbox_gate is not None else 0.40 * frame.shape[0])
+                    )
+                    hip_y_gate = (
+                        pose_info["hip_y"]
+                        if isinstance(pose_info, dict)
+                        else ((sbox_gate[1] + 0.58 * body_h_gate) if sbox_gate is not None else 0.62 * frame.shape[0])
+                    )
+                    sh_y_gate = (
+                        pose_info["shoulder_y"]
+                        if isinstance(pose_info, dict)
+                        else ((sbox_gate[1] + 0.30 * body_h_gate) if sbox_gate is not None else 0.38 * frame.shape[0])
+                    )
+                    head_info = pose_info.get("head") if isinstance(pose_info, dict) else None
+                    head_y_gate = float(head_info[1]) if head_info is not None else (
+                        (sbox_gate[1] + 0.13 * body_h_gate) if sbox_gate is not None else 0.25 * frame.shape[0]
+                    )
+                    head_r_gate = float(head_info[2]) if head_info is not None else (0.12 * body_h_gate)
+
+                    if pose_tracker.kps is not None and pose_tracker.conf is not None:
+                        w_pts = [pose_tracker.kps[wi] for wi in (9, 10) if pose_tracker.conf[wi] >= 0.20]
+                    else:
+                        w_pts = []
+                    if w_pts:
+                        min_w_dist = min(float(np.hypot(center[0] - float(wp[0]), center[1] - float(wp[1]))) for wp in w_pts)
+                        min_w_y = min(float(wp[1]) for wp in w_pts)
+                        ball_above_wrists = (
+                            center[1] <= (min_w_y - max(14.0 * scale_h, 0.10 * body_h_gate))
+                            and min_w_dist >= max(16.0 * scale_h, 0.14 * body_h_gate)
+                        )
+                        ball_away = (min_w_dist >= max(24.0 * scale_h, 0.24 * body_h_gate)) or ball_above_wrists
+                    else:
+                        ball_away = (
+                            center[1] <= (head_y_gate - 1.6 * head_r_gate)
+                            or (center[1] <= (head_y_gate - 0.9 * head_r_gate) and ball_tracker.vy <= -2.0 * scale_h)
+                        )
+
+                    release_ceiling = min(sh_y_gate, head_y_gate + 0.15 * head_r_gate)
+                    if ball_away and center[1] <= release_ceiling and (points[0][1] - center[1]) >= max(14.0 * scale_h, 0.02 * frame.shape[0]):
+                        release_air_frames += 1
+                    else:
+                        release_air_frames = max(0, release_air_frames - 1)
+
+                    if not shot_released:
+                        rise_px = points[0][1] - min_y_cur
+                        cond_air_release = (release_air_frames >= 2) and rise_px >= max(24.0 * scale_h, 0.14 * body_h_gate)
+                        cond_high_arc = (
+                            len(points) >= 5
+                            and min_y_cur <= (head_y_gate - 0.85 * head_r_gate)
+                            and rise_px >= max(36.0 * scale_h, 0.22 * body_h_gate)
+                            and (
+                                ball_away
+                                or ((not w_pts) and center[1] <= head_y_gate - 1.6 * head_r_gate)
+                                or center[1] <= head_y_gate - 2.2 * head_r_gate
+                            )
+                        )
+                        cond_rim_reached = (
+                            rim is not None
+                            and min_y_cur <= rim["cy"] + max(24.0, 1.8 * rim["radius"])
+                            and min(abs(p[0] - rim["cx"]) for p in points) <= max(55.0, 2.8 * rim["radius"])
+                            and rise_px >= max(24.0 * scale_h, 0.14 * body_h_gate)
+                            and (ball_away or (not w_pts) or min_y_cur <= rim["cy"] + 1.0 * rim["radius"])
+                        )
+                        if cond_air_release or cond_high_arc or cond_rim_reached:
+                            shot_released = True
+
+                    if shot_released and rim is not None and len(points) >= MIN_POINTS:
                         xs, ys = zip(*points)
                         shot = trajectory_features(xs, ys, rim)
+
+                    # Detect ball returning below hip / dribble transition (never score an aborted pump fake)
+                    rose_cur = (points[0][1] - min_y_cur) >= max(10.0, 0.016 * frame.shape[0])
+                    returned_low = (
+                        len(points) >= 5
+                        and center[1] > max(hip_y_gate, min_y_cur + max(28.0, 0.05 * frame.shape[0]))
+                        and ball_tracker.vy > -1.0
+                    )
+                    below_waist_frames = (below_waist_frames + 1) if returned_low else 0
+                    pump_fake_dropped = (
+                        (points[0][1] - min_y_cur) >= max(22.0 * scale_h, 0.12 * body_h_gate)
+                        and center[1] >= min_y_cur + max(26.0 * scale_h, 0.15 * body_h_gate)
+                        and ball_tracker.vy >= 0.0
+                    )
+                    aborted_gather = (
+                        (not shot_released)
+                        and (
+                            center[1] > hip_y_gate + 0.03 * frame.shape[0]
+                            or pump_fake_dropped
+                            or (not shooting and center[1] > sh_y_gate + 0.08 * body_h_gate and ball_tracker.vy >= 0.0 and len(points) >= 6)
+                        )
+                    )
+                    bounced_low = shot_scored and rose_cur and center[1] > (sh_y_gate + 0.12 * frame.shape[0]) and ball_tracker.vy < -1.5 * scale_h
+                    if aborted_gather:
+                        reset_shot_state(clear_streak=False)
+                        shot = None
+                        pose = "dribbling" if (pose_tracker.shooter_box is not None or det_people) else "waiting"
+                    elif not shot_released and len(points) > 8 and (max(p[1] for p in points) - min_y_cur) < max(12.0, 0.02 * frame.shape[0]):
+                        points.popleft()
+                        if len(shot_raw_frames) > 8:
+                            shot_raw_frames.popleft()
+                        if len(shot_poses) > 8:
+                            shot_poses.popleft()
+                        shot_frame_count = min(shot_frame_count, len(shot_raw_frames))
+                    elif below_waist_frames >= 3:
+                        if shot_released and not shot_scored and (rose_cur or (rim is not None and min_y_cur <= rim["cy"] + 3.6 * rim["radius"])):
+                            score_active_shot(now, shot, rim, frame.shape, court_prob, active_kin)
+                        reset_shot_state(clear_streak=True)
+                        shot = None
+                        pose = "dribbling" if (pose_tracker.shooter_box is not None or det_people) else "waiting"
+                    elif bounced_low or (shot_scored and len(points) >= 10 and not shooting and center[1] > sh_y_gate and ball_tracker.vy >= 0.0):
+                        reset_shot_state(clear_streak=True)
+                        shot = None
+                        pose = "dribbling" if (pose_tracker.shooter_box is not None or det_people) else "waiting"
                 else:
                     missed = 0
-                    if in_shot and not shot_scored and len(points) >= 6:
-                        min_y_end = min(p[1] for p in points)
-                        if (points[0][1] - min_y_end > max(12.0, 0.02 * frame.shape[0])) or (rim is not None and min_y_end <= rim["cy"] + 3.6 * rim["radius"]):
-                            score_active_shot(now, shot, rim, frame.shape, court_prob, active_kin)
                     reset_shot_state()
                     shot = None
                     pose = "dribbling" if (pose_tracker.shooter_box is not None or det_people) else "waiting"
@@ -3527,7 +3665,7 @@ def run_live(
             last_court_prob = court_prob
             last_pose_kin = active_kin
 
-            if net is not None and in_shot and shot_frame_count >= 4 and shot_frame_count % 4 == 0:
+            if net is not None and in_shot and shot_released and not shot_scored and (shot_frame_count == 6 or (shot_frame_count >= 8 and shot_frame_count % 8 == 0)):
                 cached_video_logit = _compute_net_logit(
                     list(shot_raw_frames),
                     list(points),
@@ -3538,18 +3676,18 @@ def run_live(
                 )
 
             fused_prob, pre_shot_prob, _bd = predict_live_accuracy(
-                video_logit=cached_video_logit if in_shot else None,
-                points=list(points) if in_shot else (),
+                video_logit=cached_video_logit if (in_shot and shot_released) else None,
+                points=list(points) if (in_shot and shot_released) else (),
                 rim=rim,
-                shot_info=shot,
+                shot_info=shot if shot_released else None,
                 pose_kin=active_kin,
                 court_prob=court_prob,
             )
-            if in_shot and fused_prob is not None:
+            if in_shot and shot_released and fused_prob is not None:
                 live_probability = fused_prob
 
             call = None
-            if in_shot and (live_probability is not None or shot is not None):
+            if in_shot and shot_released and (live_probability is not None or shot is not None):
                 call, live_probability = _classify_shot(
                     live_probability,
                     threshold=threshold,
@@ -3559,10 +3697,10 @@ def run_live(
 
             if court_tracker is not None and show_court_lines and court_tracker.H_c2i is not None:
                 ch.draw_court_overlay(frame, court_tracker.H_c2i, color=(0, 210, 145), thickness=1)
-            if shot is not None and points:
+            if shot_released and shot is not None and points:
                 _draw_parabola(frame, shot["coef"], rim, points[-1][0])
 
-            if in_shot and not shot_scored and len(points) >= 6:
+            if in_shot and shot_released and not shot_scored and len(points) >= 6:
                 min_y = min(p[1] for p in points)
                 rose_enough = (points[0][1] - min_y) >= max(14.0, 0.022 * frame.shape[0])
                 reached_rim = (
@@ -3582,11 +3720,11 @@ def run_live(
                 )
                 fell_after_apex = (
                     (rose_enough or (rim is not None and min_y <= rim["cy"] + 3.6 * rim["radius"]))
-                    and len(points) >= 12
-                    and (points[-2][1] - min_y) > max(20.0, 0.030 * frame.shape[0])
-                    and (points[-1][1] - min_y) > max(54.0, 0.085 * frame.shape[0])
-                    and (points[-1][1] - points[-2][1]) > 0.5
-                    and ball_tracker.vy > 1.6
+                    and len(points) >= 8
+                    and (points[-2][1] - min_y) > max(14.0, 0.022 * frame.shape[0])
+                    and (points[-1][1] - min_y) > max(44.0, 0.065 * frame.shape[0])
+                    and (points[-1][1] - points[-2][1]) > 0.4
+                    and ball_tracker.vy > 1.2 * scale_h
                 )
                 if crossed_rim or fell_after_apex:
                     call = score_active_shot(now, shot, rim, frame.shape, court_prob, active_kin)
@@ -3602,8 +3740,9 @@ def run_live(
                 cv2.circle(frame, (int(parts["face"]["cx"]), int(parts["face"]["cy"])), 4, (255, 200, 0), -1, cv2.LINE_AA)
                 for hand in parts["hands"]:
                     cv2.circle(frame, (int(hand["cx"]), int(hand["cy"])), 4, (0, 140, 255), -1, cv2.LINE_AA)
-            for point in points:
-                cv2.circle(frame, (int(point[0]), int(point[1])), 3, (0, 220, 255), -1, cv2.LINE_AA)
+            if shot_released:
+                for point in points:
+                    cv2.circle(frame, (int(point[0]), int(point[1])), 3, (0, 220, 255), -1, cv2.LINE_AA)
             if center is not None:
                 cv2.circle(frame, (int(center[0]), int(center[1])), 7, (0, 255, 255), 2, cv2.LINE_AA)
 
